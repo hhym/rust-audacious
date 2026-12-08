@@ -94,10 +94,6 @@ impl Liked {
         self.items.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
     /// 已经收藏过（同一个文件 / 同一个在线 id）返回 false。
     pub fn add(&mut self, item: LikedItem) -> bool {
         let key = item.key();

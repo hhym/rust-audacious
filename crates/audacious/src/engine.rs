@@ -113,6 +113,11 @@ pub enum Cmd {
     Shutdown,
 }
 
+/// 在线曲目重新取地址的回调：给条目，返回一个新的播放地址。
+///
+/// 播放前调用，用来把过期的 CDN 地址换掉；返回 `None` 表示沿用条目里原有的地址。
+pub type MediaResolver = Arc<dyn Fn(&audcore::Entry) -> Option<String> + Send + Sync>;
+
 /// 进程内共享状态，UI 和 IPC 服务共用。
 #[derive(Clone)]
 pub struct Shared {
@@ -123,6 +128,8 @@ pub struct Shared {
     pub spectrum: Arc<Mutex<SpectrumBuffer>>,
     /// audtool `quit` 置位，UI/无界面模式据此退出。
     pub shutdown: Arc<AtomicBool>,
+    /// 在线曲目重新解析（插件装好之后由 UI 注入）
+    resolver: Arc<Mutex<Option<MediaResolver>>>,
     tx: Sender<Cmd>,
 }
 
@@ -141,6 +148,7 @@ impl Shared {
         let spectrum = Arc::new(Mutex::new(SpectrumBuffer::default()));
 
         let (tx, rx) = channel();
+        let resolver: Arc<Mutex<Option<MediaResolver>>> = Arc::new(Mutex::new(None));
         let shared = Shared {
             playlist: playlist.clone(),
             state: state.clone(),
@@ -148,6 +156,7 @@ impl Shared {
             eq: eq.clone(),
             spectrum: spectrum.clone(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            resolver: resolver.clone(),
             tx,
         };
 
@@ -161,7 +170,7 @@ impl Shared {
         std::thread::Builder::new()
             .name("audacious-engine".into())
             .spawn(move || {
-                let mut engine = Engine::new(rx, playlist, state, eq, spectrum);
+                let mut engine = Engine::new(rx, playlist, state, eq, spectrum, resolver);
                 engine.run();
             })
             .expect("无法启动播放线程");
@@ -179,6 +188,13 @@ impl Shared {
 
     pub fn state(&self) -> PlaybackState {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// UI 加载完插件后把「重新取地址」的能力交给引擎。
+    pub fn set_resolver(&self, f: MediaResolver) {
+        if let Ok(mut slot) = self.resolver.lock() {
+            *slot = Some(f);
+        }
     }
 
     pub fn playlist(&self) -> Playlist {
@@ -479,6 +495,7 @@ impl NullPlayer {
 
 struct Engine {
     rx: Receiver<Cmd>,
+    resolver: Arc<Mutex<Option<MediaResolver>>>,
     playlist: Arc<Mutex<Playlist>>,
     state: Arc<Mutex<PlaybackState>>,
     eq: Arc<EqSettings>,
@@ -498,10 +515,12 @@ impl Engine {
         state: Arc<Mutex<PlaybackState>>,
         eq: Arc<EqSettings>,
         spectrum: Arc<Mutex<SpectrumBuffer>>,
+        resolver: Arc<Mutex<Option<MediaResolver>>>,
     ) -> Self {
         let volume = state.lock().map(|s| s.volume).unwrap_or(0.8);
         Engine {
             rx,
+            resolver,
             playlist,
             state,
             eq,
@@ -693,6 +712,27 @@ impl Engine {
         }
     }
 
+    /// 播放前刷新在线曲目的地址；拿不到就返回 `None`，沿用原地址。
+    fn fresh_online_url(&self, entry: &audcore::Entry) -> Option<String> {
+        if !is_online_entry(entry) {
+            return None;
+        }
+        let f = self.resolver.lock().ok().and_then(|g| g.clone())?;
+        match f(entry) {
+            Some(url) if !url.is_empty() => {
+                log::info!("在线曲目重新解析成功：{}", entry.display_title());
+                Some(url)
+            }
+            _ => {
+                log::warn!(
+                    "在线曲目重新解析失败，沿用原地址：{}",
+                    entry.display_title()
+                );
+                None
+            }
+        }
+    }
+
     fn start(&mut self, index: usize) {
         let entry = {
             let pl = match self.playlist.lock() {
@@ -703,8 +743,17 @@ impl Engine {
         };
         let Some(entry) = entry else { return };
 
+        // 在线曲目：先用插件换一个新地址（CDN 地址几个小时就过期），
+        // 换不到就沿用条目里存的旧地址，至少还有机会播。
+        let mut target = entry.path.clone();
+        if is_online_entry(&entry) {
+            if let Some(url) = self.fresh_online_url(&entry) {
+                target = PathBuf::from(url);
+            }
+        }
+
         // 在线音源：先落到本地缓存，再走正常的解码路径
-        let media_path = match local_media_path(&entry.path) {
+        let media_path = match local_media_path(&target) {
             Ok(path) => path,
             Err(err) => {
                 self.fail(&entry.title, &format!("无法获取在线音源：{err}"));
@@ -1259,6 +1308,15 @@ fn open_with_fallback(path: &Path) -> anyhow::Result<(SymSource, PathBuf, bool)>
     Ok((src, wav, true))
 }
 
+/// 这条目是不是在线曲目（带 http(s) 地址、且记着插件出处）。
+fn is_online_entry(entry: &audcore::Entry) -> bool {
+    if entry.plugin.is_none() || entry.item.is_none() {
+        return false;
+    }
+    let p = entry.path.to_string_lossy();
+    p.starts_with("http://") || p.starts_with("https://")
+}
+
 fn path_format(path: &Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_uppercase())
@@ -1268,6 +1326,68 @@ fn path_format(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有「http(s) 地址 + 记着插件出处」的条目才需要回插件重解析。
+    #[test]
+    fn online_entry_detection() {
+        let mut e = audcore::Entry {
+            path: PathBuf::from("https://cdn.example.com/a.m4a"),
+            ..Default::default()
+        };
+        assert!(!is_online_entry(&e), "没有出处不算在线条目");
+
+        e.plugin = Some("85听书网".into());
+        e.item = Some(serde_json::json!({"id": "1"}));
+        assert!(is_online_entry(&e));
+
+        e.path = PathBuf::from("/music/a.mp3");
+        assert!(!is_online_entry(&e), "本地文件不需要重解析");
+    }
+
+    fn bare_engine(resolver: Arc<Mutex<Option<MediaResolver>>>) -> Engine {
+        let (_tx, rx) = channel();
+        Engine::new(
+            rx,
+            Arc::new(Mutex::new(Playlist::default())),
+            Arc::new(Mutex::new(PlaybackState::default())),
+            Arc::new(EqSettings::new(vec![0.0; 10], false)),
+            Arc::new(Mutex::new(SpectrumBuffer::default())),
+            resolver,
+        )
+    }
+
+    /// 装了 resolver 之后，在线条目能换到新地址；解析失败沿用旧地址。
+    #[test]
+    fn resolver_refreshes_online_url() {
+        let slot: Arc<Mutex<Option<MediaResolver>>> = Arc::new(Mutex::new(None));
+        let engine = bare_engine(slot.clone());
+
+        let mut e = audcore::Entry {
+            path: PathBuf::from("https://cdn.example.com/old.m4a"),
+            plugin: Some("测试插件".into()),
+            item: Some(serde_json::json!({"id": "1"})),
+            ..Default::default()
+        };
+        // 还没注入 resolver：不刷新
+        assert!(engine.fresh_online_url(&e).is_none());
+
+        *slot.lock().unwrap() = Some(Arc::new(|entry: &audcore::Entry| {
+            assert_eq!(entry.plugin.as_deref(), Some("测试插件"));
+            Some("https://cdn.example.com/new.m4a".to_string())
+        }));
+        assert_eq!(
+            engine.fresh_online_url(&e).as_deref(),
+            Some("https://cdn.example.com/new.m4a")
+        );
+
+        // 插件给空串 = 解析失败，返回 None 让调用方沿用旧地址
+        *slot.lock().unwrap() = Some(Arc::new(|_: &audcore::Entry| Some(String::new())));
+        assert!(engine.fresh_online_url(&e).is_none());
+
+        // 本地文件根本不会去问插件
+        e.path = PathBuf::from("/music/a.mp3");
+        assert!(engine.fresh_online_url(&e).is_none());
+    }
 
     /// 安装流程里「只抽出 bin/ffmpeg.exe」这一步要能正确解包。
     #[test]

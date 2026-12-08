@@ -88,10 +88,6 @@ impl Default for LoginState {
 }
 
 impl LoginState {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     /// 打开窗口并立刻向插件要一张新二维码。
     pub fn open(&mut self, plugin: MygoPlugin) {
         self.open = true;

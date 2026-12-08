@@ -70,12 +70,6 @@ impl PluginPick {
         self.entries.extend(files);
     }
 
-    fn go_up(&mut self) {
-        if let Some(parent) = self.dir.parent() {
-            self.dir = parent.to_path_buf();
-            self.refresh();
-        }
-    }
 }
 
 impl Browser {
@@ -155,6 +149,8 @@ pub struct App {
     plugins: Vec<audcore::plugin::PluginInfo>,
     /// 在线插件（MusicFree 标准）
     media_plugins: Vec<audplugins::OnlinePlugin>,
+    /// 给引擎用的插件注册表：播放前重新解析在线地址时按名字查找
+    plugin_registry: std::sync::Arc<std::sync::Mutex<Vec<audplugins::OnlinePlugin>>>,
     /// 待确认删除的插件：(显示名, 文件或目录, 插件 id)
     plugin_delete: Option<(String, std::path::PathBuf, Option<String>)>,
     /// 删除时是否连登录数据一起清
@@ -297,6 +293,8 @@ impl App {
 
         let (tx_covers, rx_covers) =
             std::sync::mpsc::channel::<(String, Result<Vec<u8>, String>)>();
+        let registry: std::sync::Arc<std::sync::Mutex<Vec<audplugins::OnlinePlugin>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut app = App {
             state: shared.state(),
             playlist: shared.playlist(),
@@ -319,8 +317,9 @@ impl App {
             theme_button_rect: None,
             plugins: Vec::new(),
             media_plugins: Vec::new(),
+            plugin_registry: registry.clone(),
             plugin_delete: None,
-        ffmpeg_confirm_uninstall: false,
+            ffmpeg_confirm_uninstall: false,
             plugin_delete_clear: false,
             plugin_checks: std::collections::HashMap::new(),
             plugin_check_started: std::collections::HashMap::new(),
@@ -401,6 +400,37 @@ impl App {
                 }
             }
         }
+
+        // 引擎播放在线曲目前会回来问一句「这歌现在的新地址是什么」
+        let registry = app.plugin_registry.clone();
+        app.shared.set_resolver(std::sync::Arc::new(move |entry: &audcore::Entry| {
+            let name = entry.plugin.clone()?;
+            let item = entry.item.clone()?;
+            let plugin = {
+                let guard = match registry.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                guard
+                    .iter()
+                    .find(|p| p.name() == name)
+                    .cloned()
+                    .or_else(|| {
+                        // 显示名可能带版本后缀，退一步按包含匹配
+                        guard.iter().find(|p| name.contains(&p.name())).cloned()
+                    })
+            }?;
+            match plugin.media(&item, "standard") {
+                Ok(src) => {
+                    audplugins::remember_headers(&src.url, &src.headers);
+                    Some(src.url)
+                }
+                Err(err) => {
+                    log::warn!("重新解析在线地址失败（{name}）：{err}");
+                    None
+                }
+            }
+        }));
 
         app
     }
@@ -529,6 +559,16 @@ impl App {
                 ))
             });
             self.cover_textures.insert(url, tex);
+        }
+        // 纹理只插不删会一直吃显存：超过上限就丢掉最早入库的那批
+        const COVER_CAP: usize = 160;
+        if self.cover_textures.len() > COVER_CAP {
+            let mut keys: Vec<String> = self.cover_textures.keys().cloned().collect();
+            keys.sort();
+            let drop_n = self.cover_textures.len() - COVER_CAP + 24;
+            for k in keys.into_iter().take(drop_n) {
+                self.cover_textures.remove(&k);
+            }
         }
     }
 
@@ -1132,7 +1172,7 @@ impl App {
                                     p.accent_soft,
                                 );
                             }
-                            paint_shirt(ui.painter(), rect, p.accent, p.panel);
+                            paint_theme_icon(ui.painter(), rect, p.accent);
                             let resp = resp.on_hover_text(self.t(
                                 "切换主题（橘黄 / 浅色 / 深色）",
                                 "Switch theme (amber / light / dark)",
@@ -1857,7 +1897,7 @@ impl App {
                     .min(right_edge - group_w);
                 let cy = card.center().y;
                 let liked = self.current_liked();
-                let mut rect_at = |i: usize, size: f32| {
+                let rect_at = |i: usize, size: f32| {
                     egui::Rect::from_center_size(
                         egui::pos2(x0 + size * 0.5 + i as f32 * (bsize + gap) * 0.92, cy),
                         vec2(size, size),
@@ -2360,6 +2400,13 @@ impl App {
     // ---------------------------------------------------------- 在线插件
 
     /// 重新扫描插件目录：放到后台线程，避免插件卡死时界面「无响应」。
+    /// 把插件列表同步给引擎要用的注册表（克隆很便宜，插件内部是 Arc）。
+    fn sync_plugin_registry(&self) {
+        if let Ok(mut reg) = self.plugin_registry.lock() {
+            *reg = self.media_plugins.clone();
+        }
+    }
+
     fn reload_media_plugins(&mut self) {
         let dir = audplugins::plugins_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -2479,6 +2526,7 @@ impl App {
                     if self.search_plugin >= self.media_plugins.len() {
                         self.search_plugin = 0;
                     }
+                    self.sync_plugin_registry();
                     self.scan_rx = None;
                     self.toast(format!("已加载 {count} 个在线插件"));
                 }
@@ -2542,13 +2590,22 @@ impl App {
                 Ok(Ok((item, source, play_now, plugin_index))) => {
                     self.resolve_rx = None;
                     audplugins::remember_headers(&source.url, &source.headers);
-                    let entry = remote_entry(&item, &source.url);
+                    let plugin_name = self
+                        .media_plugins
+                        .get(plugin_index)
+                        .map(|p| p.name())
+                        .unwrap_or_default();
+                    let entry = remote_entry(&item, &source.url, Some(&plugin_name));
                     let title = entry.display_title();
-                    let index = {
-                        let Ok(mut pl) = self.shared.playlist.lock() else {
-                            return;
-                        };
-                        pl.add(entry)
+                    // 锁失败不能 return：这个函数里还排着歌词、封面、批量队列的轮询
+                    let index = match self.shared.playlist.lock() {
+                        Ok(mut pl) => Some(pl.add(entry)),
+                        Err(_) => None,
+                    };
+                    let Some(index) = index else {
+                        self.resolve_rx = None;
+                        self.toast(self.t("播放列表忙，这一条先跳过", "Playlist is busy; skipped"));
+                        return;
                     };
                     self.shared.send(Cmd::Refresh);
                     if !play_now {
@@ -2868,8 +2925,8 @@ impl App {
 
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(title.clone()).strong().color(p.accent));
-                    ui.label(RichText::new(desc.clone()).small().color(p.dim));
+                    ui.label(RichText::new(title).strong().color(p.accent));
+                    ui.label(RichText::new(desc).small().color(p.dim));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let button_width = 210.0;
@@ -2880,7 +2937,7 @@ impl App {
                                 .hint_text("https://example.com/plugin.zip"),
                         );
                         if ui
-                            .add(egui::Button::new(RichText::new(install_label.clone()).color(
+                            .add(egui::Button::new(RichText::new(install_label).color(
                                 egui::Color32::WHITE,
                             ))
                             .fill(p.accent))
@@ -2888,10 +2945,10 @@ impl App {
                         {
                             do_install = true;
                         }
-                        if ui.button(zip_label.clone()).clicked() {
+                        if ui.button(zip_label).clicked() {
                             open_zip = true;
                         }
-                        if ui.button(folder_label.clone()).clicked() {
+                        if ui.button(folder_label).clicked() {
                             open_folder = true;
                         }
                     });
@@ -3720,12 +3777,7 @@ fn paint_spectrum(painter: &egui::Painter, rect: egui::Rect, spectrum: &[f32], p
             egui::pos2(x, baseline - h),
             egui::pos2(x + bar_w, baseline),
         );
-        let color = if p.accent.r() as u32 + p.accent.g() as u32 + p.accent.b() as u32 > 400 {
-            p.accent
-        } else {
-            p.accent
-        };
-        painter.rect_filled(bar, CornerRadius::same(1), color);
+        painter.rect_filled(bar, CornerRadius::same(1), p.accent);
     }
 }
 
@@ -3737,13 +3789,8 @@ pub fn paths_from_args(args: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 在给定矩形里画一件 T 恤，用作「换肤」按钮的图标。
-fn paint_shirt(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    color: egui::Color32,
-    collar: egui::Color32,
-) {
+/// 工具栏最右边的「换肤」按钮图标：一套配色盘（沿用 Tabler palette）。
+fn paint_theme_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     tabler(painter, rect, "palette", color);
 }
 
@@ -3760,7 +3807,7 @@ fn home_track_key(track: &serde_json::Value) -> String {
 }
 
 /// 由搜索到的歌曲 JSON 和播放地址构造播放列表条目。
-fn remote_entry(item: &serde_json::Value, url: &str) -> audcore::Entry {
+fn remote_entry(item: &serde_json::Value, url: &str, plugin: Option<&str>) -> audcore::Entry {
     audcore::Entry {
         path: PathBuf::from(url),
         title: item["title"].as_str().unwrap_or("在线歌曲").to_string(),
@@ -3768,6 +3815,9 @@ fn remote_entry(item: &serde_json::Value, url: &str) -> audcore::Entry {
         album: item["album"].as_str().unwrap_or("在线".into()).to_string(),
         length: item["duration"].as_f64(),
         format: "在线".into(),
+        // 记下来源：地址过期后靠这两个字段回插件重新解析
+        plugin: plugin.map(|s| s.to_string()),
+        item: Some(item.clone()),
     }
 }
 
@@ -3807,7 +3857,7 @@ impl App {
             .frame(
                 egui::Frame::NONE
                     .fill(p.bg)
-                    .stroke(egui::Stroke::new(1.0, p.panel))
+                    .stroke(egui::Stroke::new(1.0_f32, p.panel))
                     .inner_margin(egui::Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
@@ -4856,39 +4906,6 @@ impl App {
         }
     }
 
-    /// 在线插件选择器：显示插件名，点开可以换插件。
-    fn plugin_selector(&mut self, ui: &mut egui::Ui, p: &Palette, key: &'static str) {
-        if self.media_plugins.is_empty() {
-            ui.label(
-                RichText::new(self.t("未安装在线插件", "No online plugin"))
-                    .small()
-                    .color(p.dim),
-            );
-            return;
-        }
-        let names: Vec<String> = self.media_plugins.iter().map(|pl| pl.name()).collect();
-        let current = names
-            .get(self.search_plugin)
-            .cloned()
-            .unwrap_or_else(|| "—".into());
-        let resp = ui.add(
-            egui::Button::new(RichText::new(elide(&current, 24)).color(p.accent)),
-        );
-        let was_open = self.plugin_picker_open && self.plugin_picker_source == key;
-        if resp.clicked() {
-            self.plugin_picker_open = !was_open;
-            self.plugin_picker_source = key;
-            if self.plugin_picker_open {
-                self.plugin_page = self.search_plugin / Self::PLUGIN_PAGE_SIZE;
-            }
-        }
-        if self.plugin_picker_open && self.plugin_picker_source == key {
-            let pos = resp.rect.left_bottom() + vec2(0.0, 4.0);
-            let area_id = egui::Id::new(("main-plugin-picker", key));
-            self.plugin_picker_ui(ui.ctx(), pos, &names, p, was_open, area_id);
-        }
-    }
-
     const PLUGIN_PAGE_SIZE: usize = 16;
 
     /// 插件选择弹层：每页 8 个，底部翻页。
@@ -4919,7 +4936,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(p.panel)
-                    .stroke(egui::Stroke::new(1.0, p.accent))
+                    .stroke(egui::Stroke::new(1.0_f32, p.accent))
                     .inner_margin(egui::Margin::same(8))
                     .corner_radius(egui::CornerRadius::same(6))
                     .show(ui, |ui| {
@@ -5013,6 +5030,13 @@ impl App {
                 self.home_stack.clear();
                 self.home = None;
                 self.home_error = None;
+                // 待解析队列里存的是旧插件的条目，换了插件就不能再用
+                if !self.resolve_queue.is_empty() || self.batch_add.is_some() {
+                    self.resolve_queue.clear();
+                    self.batch_add = None;
+                    self.toast(self.t("已切换插件，批量加入已取消", "Switched plugin; batch add cancelled"));
+                }
+                self.home_selected.clear();
             }
             self.search_plugin = i;
             self.plugin_picker_open = false;
@@ -6400,11 +6424,6 @@ mod round_cover_tests {
     }
 }
 
-/// 喜欢：实心心形（两个圆 + 一个尖角三角），跟迷你卡片里那颗心同一套画法。
-fn heart_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
-    tabler(painter, rect, "heart", color);
-}
-
 /// 工具栏上的图标按钮：30×30，悬停变亮 + 淡淡底色，带 tooltip。
 fn icon_button(
     ui: &mut egui::Ui,
@@ -6548,7 +6567,7 @@ fn tabler_texture(ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle
 /// 侧栏「乐库」用的文件夹图标：Tabler 仓库里没有 24px 的 folder PNG，
 /// 这里按同样的网格手绘——上沿一条短横（夹层）+ 主体圆角轮廓。
 fn paint_folder_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
-    let stroke = egui::Stroke::new(1.4, color);
+    let stroke = egui::Stroke::new(1.4_f32, color);
     let r = rect.shrink(1.2);
     let w = r.width();
     let h = r.height();

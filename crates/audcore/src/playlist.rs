@@ -20,6 +20,14 @@ pub struct Entry {
     pub length: Option<f64>,
     /// 容器/格式名，例如 "MP3"、"FLAC"。
     pub format: String,
+    /// 在线曲目的出处：插件显示名（如 `85听书网`），本地文件为 None。
+    ///
+    /// 在线地址（B 站、喜马拉雅等）带有效期，过期后靠这两个字段回插件重新解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+    /// 在线曲目的原始条目（插件给的 title/id/artist 等），用于重新解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<serde_json::Value>,
 }
 
 impl Entry {
@@ -33,6 +41,8 @@ impl Entry {
             album: meta.album,
             length: meta.length,
             format: meta.format,
+            plugin: None,
+            item: None,
         }
     }
 

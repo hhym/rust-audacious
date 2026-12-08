@@ -330,11 +330,6 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
     }
 }
 
-/// 递归收集目录里的音频文件（不跟随符号链接，避免绕圈）。
-pub fn collect_audio_files(dir: &std::path::Path, out: &mut Vec<PathBuf>, depth: usize) {
-    collect_audio_files_with(dir, out, depth, None, None);
-}
-
 /// 带进度与取消的版本：`seen` 记扫描过的条目数，`stop` 置 true 立刻收手。
 pub fn collect_audio_files_with(
     dir: &std::path::Path,
