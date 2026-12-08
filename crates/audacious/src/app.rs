@@ -190,14 +190,26 @@ pub struct App {
     search_results: Vec<serde_json::Value>,
     search_status: SearchStatus,
     search_rx: Option<Receiver<Result<Vec<serde_json::Value>, String>>>,
+    /// 搜索结果已经翻到第几页（插件按页返回，MyGo 一页 20 条）
+    search_page: u32,
+    /// 本次请求是「加载更多」还是「重新搜」：决定结果是追加还是替换
+    search_more: bool,
+    /// 插件已经翻到底（返回空页或全是重复条目）
+    search_exhausted: bool,
     /// 在线歌曲解析结果：item + 播放地址
     resolve_rx: Option<
         Receiver<Result<(serde_json::Value, audplugins::MediaSource, bool, usize), String>>,
     >,
     /// 首页列表勾选的条目（key 见 [`home_track_key`]）
     home_selected: std::collections::HashSet<String>,
-    /// 批量加入播放列表的待解析队列
-    resolve_queue: std::collections::VecDeque<(serde_json::Value, bool)>,
+    /// 批量加入播放列表的待解析队列（每条记住自己是哪个插件的）
+    resolve_queue: std::collections::VecDeque<ResolveTask>,
+    /// 搜索结果的勾选集合（key 见 [`home_track_key`]）
+    search_selected: std::collections::HashSet<String>,
+    /// 喜欢页的勾选集合（按行号，删除后会清空重来）
+    liked_selected: std::collections::HashSet<usize>,
+    /// 本轮批量加入里失败的条数（单条失败不再中断整批）
+    batch_failed: usize,
     /// 批量加入进度：(已处理, 总数)
     batch_add: Option<(usize, usize)>,
     /// 主面板当前标签页
@@ -344,9 +356,15 @@ impl App {
             search_results: Vec::new(),
             search_status: SearchStatus::Idle,
             search_rx: None,
+            search_page: 0,
+            search_more: false,
+            search_exhausted: false,
             resolve_rx: None,
             home_selected: std::collections::HashSet::new(),
             resolve_queue: std::collections::VecDeque::new(),
+            search_selected: std::collections::HashSet::new(),
+            liked_selected: std::collections::HashSet::new(),
+            batch_failed: 0,
             batch_add: None,
             tab: MainTab::Songs,
             liked: Liked::load(),
@@ -2625,19 +2643,56 @@ impl App {
         if let Some(rx) = &self.search_rx {
             match rx.try_recv() {
                 Ok(Ok(items)) => {
-                    self.search_results = items;
-                    self.search_status = SearchStatus::Idle;
                     self.search_rx = None;
+                    self.search_status = SearchStatus::Idle;
+                    let more = self.search_more;
+                    self.search_more = false;
+                    if more {
+                        // 追加：按 key 去重，插件把同一页重复吐回来时不会刷出一堆一样的行
+                        let mut seen: std::collections::HashSet<String> =
+                            self.search_results.iter().map(home_track_key).collect();
+                        let before = self.search_results.len();
+                        for item in items {
+                            if seen.insert(home_track_key(&item)) {
+                                self.search_results.push(item);
+                            }
+                        }
+                        let added = self.search_results.len() - before;
+                        self.search_page = self.search_page.saturating_add(1);
+                        if added == 0 {
+                            // 没有新条目：要么真到底了，要么插件不认页号
+                            self.search_exhausted = true;
+                            self.toast(self.t("没有更多结果了", "No more results"));
+                        }
+                    } else {
+                        self.search_results = items;
+                        self.search_page = 1;
+                        if self.search_results.is_empty() {
+                            self.search_exhausted = true;
+                        }
+                    }
                 }
                 Ok(Err(err)) => {
-                    self.search_results.clear();
-                    self.search_status = SearchStatus::Error(err);
                     self.search_rx = None;
+                    let more = self.search_more;
+                    self.search_more = false;
+                    if more {
+                        // 翻页失败不该把已经拿到的结果清掉，提示一句就够
+                        self.search_status = SearchStatus::Idle;
+                        self.toast(format!(
+                            "{}：{err}",
+                            self.t("加载更多失败", "Failed to load more")
+                        ));
+                    } else {
+                        self.search_results.clear();
+                        self.search_status = SearchStatus::Error(err);
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.search_status = SearchStatus::Error("搜索线程异常结束".into());
                     self.search_rx = None;
+                    self.search_more = false;
                 }
             }
         }
@@ -2710,21 +2765,24 @@ impl App {
                 }
                 Ok(Err(err)) => {
                     self.resolve_rx = None;
-                    if let Some((done, total)) = self.batch_add.take() {
-                        self.resolve_queue.clear();
-                        let msg = format!(
-                            "{}{done}/{total} {}",
-                            self.t("批量加入中断：已完成 ", "Batch add stopped at "),
-                            self.t("首", "items")
-                        );
-                        self.toast(msg);
-                    }
-                    let brief = self.t(
-                        "播放地址解析失败：插件拿不到可播放的链接。  
+                    // 批量过程中单条失败只记一笔、接着下一条：
+                    // 一首取不到就整批中断太糟，尤其是几十首的歌单
+                    let in_batch = self.batch_add.is_some() || !self.resolve_queue.is_empty();
+                    if in_batch {
+                        self.batch_failed += 1;
+                        // 失败也算走完一条，否则进度永远停在 n-1/n、spinner 转不停
+                        if let Some((done, total)) = self.batch_add {
+                            self.batch_add = Some((done.saturating_add(1), total));
+                        }
+                        log::warn!("批量加入跳过一条：{}", err.lines().next().unwrap_or(""));
+                    } else {
+                        let brief = self.t(
+                            "播放地址解析失败：插件拿不到可播放的链接。  
 换一个音源插件，或稍后重试。",
-                        "Failed to resolve a playable URL.",
-                    );
-                    self.show_error(brief, audplugins::friendly_error(&err.to_string()));
+                            "Failed to resolve a playable URL.",
+                        );
+                        self.show_error(brief, audplugins::friendly_error(&err.to_string()));
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2741,16 +2799,28 @@ impl App {
 
         // 批量加入队列：上一首解析完自动接下一首，全部完成给一句总结
         if self.resolve_rx.is_none() {
-            if let Some((item, play_now)) = self.resolve_queue.pop_front() {
-                self.resolve_media(&item, play_now);
+            if let Some(task) = self.resolve_queue.pop_front() {
+                self.resolve_with(&task.item, task.play_now, task.plugin);
             } else if let Some((done, total)) = self.batch_add {
                 if done >= total {
                     self.batch_add = None;
-                    self.toast(format!(
-                        "{}{total} {}",
-                        self.t("已加入播放列表 ", "Added to playlist: "),
-                        self.t("首", "items")
-                    ));
+                    let failed = std::mem::take(&mut self.batch_failed);
+                    let ok = total.saturating_sub(failed);
+                    let msg = if failed == 0 {
+                        format!(
+                            "{}{total} {}",
+                            self.t("已加入播放列表 ", "Added to playlist: "),
+                            self.t("首", "items")
+                        )
+                    } else {
+                        format!(
+                            "{}{ok} {}，{failed} {}",
+                            self.t("已加入 ", "Added "),
+                            self.t("首", "items"),
+                            self.t("首取地址失败被跳过", "failed and skipped")
+                        )
+                    };
+                    self.toast(msg);
                 }
             }
         }
@@ -2760,6 +2830,26 @@ impl App {
     }
 
     fn start_search(&mut self) {
+        self.search_page = 0;
+        self.search_exhausted = false;
+        self.run_search(1, false);
+    }
+
+    /// 当前进行中的请求是不是「加载更多」（用来决定底部显示 spinner 还是按钮）。
+    fn search_more_pending(&self) -> bool {
+        self.search_more
+    }
+
+    /// 结果列表底部的「加载更多」：同一个关键词往后翻一页。
+    fn load_more_search(&mut self) {
+        if self.search_rx.is_some() || self.search_exhausted || self.search_page == 0 {
+            return;
+        }
+        self.run_search(self.search_page + 1, true);
+    }
+
+    /// 真正起线程去搜。`more = true` 时结果会追加到现有列表后面。
+    fn run_search(&mut self, page: u32, more: bool) {
         let Some(plugin) = self.media_plugins.get(self.search_plugin).cloned() else {
             self.search_status = SearchStatus::Error("没有可用的在线插件".into());
             return;
@@ -2781,9 +2871,10 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.search_rx = Some(rx);
         self.search_status = SearchStatus::Busy;
+        self.search_more = more;
         std::thread::spawn(move || {
             let result = plugin
-                .search_tracks(&query, 1)
+                .search_tracks(&query, page)
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
         });
@@ -2791,8 +2882,13 @@ impl App {
 
     /// 解析播放地址：`play_now = true` 直接播放，否则只加入列表。
     fn resolve_media(&mut self, item: &serde_json::Value, play_now: bool) {
-        log::info!("resolve_media play_now={play_now} idx={}", self.search_plugin);
-        let Some(plugin) = self.media_plugins.get(self.search_plugin).cloned() else {
+        self.resolve_with(item, play_now, self.search_plugin);
+    }
+
+    /// 指定插件解析播放地址（喜欢页的条目可能来自不同插件）。
+    fn resolve_with(&mut self, item: &serde_json::Value, play_now: bool, plugin_index: usize) {
+        log::info!("resolve_media play_now={play_now} idx={plugin_index}");
+        let Some(plugin) = self.media_plugins.get(plugin_index).cloned() else {
             log::warn!("没有插件可解析");
             return;
         };
@@ -2805,7 +2901,7 @@ impl App {
         }
 
         let item = item.clone();
-        let index = self.search_plugin;
+        let index = plugin_index;
         let (tx, rx) = std::sync::mpsc::channel();
         self.resolve_rx = Some(rx);
         std::thread::spawn(move || {
@@ -3876,6 +3972,14 @@ pub fn paths_from_args(args: &[String]) -> Vec<PathBuf> {
 /// 工具栏最右边的「换肤」按钮图标：一套配色盘（沿用 Tabler palette）。
 fn paint_theme_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
     tabler(painter, rect, "palette", color);
+}
+
+/// 一条待解析的在线条目：带上是哪个插件给的，批量队列里混着多个插件也不会串。
+#[derive(Clone)]
+struct ResolveTask {
+    item: serde_json::Value,
+    play_now: bool,
+    plugin: usize,
 }
 
 /// 首页/搜索条目在勾选集合里的键：优先用插件给的 id，没有就用 标题+艺人。
@@ -5114,6 +5218,13 @@ impl App {
                 self.home_stack.clear();
                 self.home = None;
                 self.home_error = None;
+                // 搜索结果也是旧插件的，别让「加载更多」去新插件翻旧关键词的页
+                self.search_results.clear();
+                self.search_status = SearchStatus::Idle;
+                self.search_rx = None;
+                self.search_more = false;
+                self.search_page = 0;
+                self.search_exhausted = false;
                 // 待解析队列里存的是旧插件的条目，换了插件就不能再用
                 if !self.resolve_queue.is_empty() || self.batch_add.is_some() {
                     self.resolve_queue.clear();
@@ -5432,8 +5543,14 @@ impl App {
                             .cloned()
                             .collect();
                         let n = picked.len();
-                        self.resolve_queue.extend(picked.into_iter().map(|it| (it, false)));
+                        let plugin = self.search_plugin;
+                        self.resolve_queue.extend(picked.into_iter().map(|it| ResolveTask {
+                            item: it,
+                            play_now: false,
+                            plugin,
+                        }));
                         self.batch_add = Some((0, n));
+                        self.batch_failed = 0;
                         self.home_selected.clear();
                         self.toast(format!(
                             "{}{n} {}",
@@ -5716,6 +5833,102 @@ impl App {
     fn search_results_grid(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let items = self.search_results.clone();
         let mut like_request: Option<usize> = None;
+        let mut load_more = false;
+        let keys: Vec<String> = items.iter().map(home_track_key).collect();
+        let selected: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.search_selected.contains(&keys[*i]))
+            .map(|(i, _)| i)
+            .collect();
+        let mut batch_add = false;
+        let mut clear_selection = false;
+        let mut select_all = false;
+
+        // 工具条：和首页列表同一套操作，勾选后批量加入，省得一首一首点＋
+        let busy_batch = self.batch_add.is_some() || !self.resolve_queue.is_empty();
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("{} {}", selected.len(), self.t("首已选", "selected")))
+                    .small()
+                    .color(p.dim),
+            );
+            let all = !keys.is_empty() && selected.len() == keys.len();
+            if ui
+                .small_button(if all {
+                    self.t("取消全选", "Clear all")
+                } else {
+                    self.t("全选", "Select all")
+                })
+                .clicked()
+            {
+                if all {
+                    clear_selection = true;
+                } else {
+                    select_all = true;
+                }
+            }
+            let label = if selected.is_empty() {
+                self.t("批量加入播放列表", "Add selected").to_string()
+            } else {
+                format!(
+                    "{} ({})",
+                    self.t("批量加入播放列表", "Add selected"),
+                    selected.len()
+                )
+            };
+            if ui
+                .add_enabled(
+                    !selected.is_empty() && !busy_batch,
+                    egui::Button::new(RichText::new(label).small()),
+                )
+                .on_hover_text(self.t(
+                    "勾选的条目逐个取播放地址后加进当前播放列表",
+                    "Resolve each selected item and append to the playlist",
+                ))
+                .clicked()
+            {
+                batch_add = true;
+            }
+            if let Some((done, total)) = self.batch_add {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!("{} {done}/{total}", self.t("正在加入…", "Adding…")))
+                        .small()
+                        .color(p.dim),
+                );
+            }
+        });
+
+        if select_all {
+            self.search_selected.extend(keys.iter().cloned());
+        }
+        if clear_selection {
+            for k in &keys {
+                self.search_selected.remove(k);
+            }
+        }
+        if batch_add {
+            let plugin = self.search_plugin;
+            let picked: Vec<serde_json::Value> =
+                selected.iter().filter_map(|i| items.get(*i).cloned()).collect();
+            let n = picked.len();
+            self.resolve_queue.extend(picked.into_iter().map(|it| ResolveTask {
+                item: it,
+                play_now: false,
+                plugin,
+            }));
+            self.batch_add = Some((0, n));
+            self.batch_failed = 0;
+            self.search_selected.clear();
+            self.toast(format!(
+                "{}{n} {}",
+                self.t("已加入队列：", "Queued: "),
+                self.t("首，正在逐个取播放地址…", "items, resolving one by one…")
+            ));
+        }
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -5744,7 +5957,18 @@ impl App {
                                 .as_f64()
                                 .map(audcore::config::format_time)
                                 .unwrap_or_else(|| "--:--".into());
-                            ui.label(format!("{}. {}", i + 1, elide(&title, 28)));
+                            ui.horizontal(|ui| {
+                                let key = home_track_key(item);
+                                let mut on = self.search_selected.contains(&key);
+                                if ui.checkbox(&mut on, "").changed() {
+                                    if on {
+                                        self.search_selected.insert(key);
+                                    } else {
+                                        self.search_selected.remove(&key);
+                                    }
+                                }
+                                ui.label(format!("{}. {}", i + 1, elide(&title, 28)));
+                            });
                             ui.label(elide(&artist, 18));
                             ui.label(elide(&album, 18));
                             ui.label(length);
@@ -5774,7 +5998,56 @@ impl App {
                             ui.end_row();
                         }
                     });
+
+                // 底部：还能不能继续翻
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    let busy = matches!(self.search_status, SearchStatus::Busy);
+                    if busy && self.search_more_pending() {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(self.t("正在加载更多…", "Loading more…"))
+                                .small()
+                                .color(p.dim),
+                        );
+                    } else if self.search_exhausted {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}（{}）",
+                                self.t("已经到底了", "That's everything"),
+                                self.search_results.len()
+                            ))
+                            .small()
+                            .color(p.dim),
+                        );
+                    } else {
+                        if ui
+                            .button(RichText::new(self.t("加载更多", "Load more")).small())
+                            .on_hover_text(self.t(
+                                "同一个关键词往后翻一页",
+                                "Fetch the next page of the same query",
+                            ))
+                            .clicked()
+                        {
+                            load_more = true;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                self.t("已加载", "loaded"),
+                                self.search_results.len()
+                            ))
+                            .small()
+                            .color(p.dim),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
             });
+        if load_more {
+            self.load_more_search();
+        }
         if let Some(i) = like_request {
             if let Some(item) = items.get(i) {
                 self.like_online(item);
@@ -5809,6 +6082,97 @@ impl App {
         let items = self.liked.items().to_vec();
         let mut play: Option<usize> = None;
         let mut remove: Option<usize> = None;
+        // 勾选集合按行号记，条目被删掉后就清空重来，避免指向错行
+        let max = items.len();
+        self.liked_selected.retain(|i| *i < max);
+        let selected: Vec<usize> = (0..max)
+            .filter(|i| self.liked_selected.contains(i))
+            .collect();
+        let mut batch_add = false;
+        let mut delete_selected = false;
+        let mut select_all = false;
+        let mut clear_selection = false;
+        let busy_batch = self.batch_add.is_some() || !self.resolve_queue.is_empty();
+
+        if !items.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("{} {}", selected.len(), self.t("首已选", "selected")))
+                        .small()
+                        .color(p.dim),
+                );
+                let all = selected.len() == max;
+                if ui
+                    .small_button(if all {
+                        self.t("取消全选", "Clear all")
+                    } else {
+                        self.t("全选", "Select all")
+                    })
+                    .clicked()
+                {
+                    if all {
+                        clear_selection = true;
+                    } else {
+                        select_all = true;
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !selected.is_empty() && !busy_batch,
+                        egui::Button::new(
+                            RichText::new(self.t("批量加入播放列表", "Add selected")).small(),
+                        ),
+                    )
+                    .on_hover_text(self.t(
+                        "本地歌直接进列表，在线歌逐个取播放地址",
+                        "Local files are appended at once; online items resolve one by one",
+                    ))
+                    .clicked()
+                {
+                    batch_add = true;
+                }
+                if ui
+                    .add_enabled(
+                        !selected.is_empty(),
+                        egui::Button::new(RichText::new(self.t("删除所选", "Remove selected")).small()),
+                    )
+                    .clicked()
+                {
+                    delete_selected = true;
+                }
+                if let Some((done, total)) = self.batch_add {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("{} {done}/{total}", self.t("正在加入…", "Adding…")))
+                            .small()
+                            .color(p.dim),
+                    );
+                }
+            });
+        }
+
+        if select_all {
+            for i in 0..max {
+                self.liked_selected.insert(i);
+            }
+        }
+        if clear_selection {
+            self.liked_selected.clear();
+        }
+        if delete_selected {
+            for i in selected.iter().rev() {
+                self.liked.remove(*i);
+            }
+            self.liked_selected.clear();
+            self.toast(format!("已移除 {} 首", selected.len()));
+        }
+        if batch_add {
+            let picked: Vec<LikedItem> = selected.iter().filter_map(|i| items.get(*i).cloned()).collect();
+            self.batch_add_selected(picked);
+            self.liked_selected.clear();
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("liked-scroll")
             .auto_shrink([false, false])
@@ -5848,6 +6212,14 @@ impl App {
                 for (i, item) in items.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
+                        let mut on = self.liked_selected.contains(&i);
+                        if ui.checkbox(&mut on, "").changed() {
+                            if on {
+                                self.liked_selected.insert(i);
+                            } else {
+                                self.liked_selected.remove(&i);
+                            }
+                        }
                         if ui.small_button("▶").clicked() {
                             play = Some(i);
                         }
@@ -5916,6 +6288,74 @@ impl App {
         };
         self.search_plugin = index;
         self.resolve_media(&js_item, true);
+    }
+
+    /// 把一批「喜欢」里的条目加进播放列表：本地文件当场入列，在线条目排队解析。
+    fn batch_add_selected(&mut self, picked: Vec<LikedItem>) {
+        let mut local = 0usize;
+        let mut tasks: Vec<ResolveTask> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for item in picked {
+            if let Some(path) = item.path.clone() {
+                if let Ok(mut pl) = self.shared.playlist.lock() {
+                    pl.add_path(&path);
+                    local += 1;
+                }
+                continue;
+            }
+            let (Some(plugin_name), Some(js_item)) = (item.plugin.clone(), item.item.clone()) else {
+                continue;
+            };
+            match self.media_plugins.iter().position(|p| p.name() == plugin_name) {
+                Some(idx) => tasks.push(ResolveTask {
+                    item: js_item,
+                    play_now: false,
+                    plugin: idx,
+                }),
+                None => {
+                    if !missing.contains(&plugin_name) {
+                        missing.push(plugin_name);
+                    }
+                }
+            }
+        }
+        if local > 0 {
+            self.shared.send(Cmd::Refresh);
+        }
+        let online = tasks.len();
+        if online > 0 {
+            self.resolve_queue.extend(tasks);
+            self.batch_add = Some((0, online));
+            self.batch_failed = 0;
+        }
+        let mut msg = String::new();
+        if local > 0 {
+            msg.push_str(&format!("{} {local} {}", self.t("已加入", "Added"), self.t("首本地歌", "local files")));
+        }
+        if online > 0 {
+            if !msg.is_empty() {
+                msg.push_str("；");
+            }
+            msg.push_str(&format!(
+                "{}{online} {}",
+                self.t("排队解析 ", "resolving "),
+                self.t("首在线歌", "online items")
+            ));
+        }
+        if !missing.is_empty() {
+            if !msg.is_empty() {
+                msg.push_str("；");
+            }
+            msg.push_str(&format!(
+                "{}：{}",
+                self.t("找不到插件", "Missing plugin"),
+                missing.join("、")
+            ));
+        }
+        if msg.is_empty() {
+            msg = self.t("没有可加入的条目", "Nothing to add").to_string();
+        }
+        self.toast(msg);
     }
 
     fn playlist_files() -> Vec<PathBuf> {
