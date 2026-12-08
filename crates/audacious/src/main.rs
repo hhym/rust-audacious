@@ -9,6 +9,7 @@ mod engine;
 mod ipc_server;
 mod liked;
 mod login;
+mod session;
 mod theme;
 
 use audcore::Config;
@@ -73,10 +74,29 @@ fn run() -> eframe::Result<()> {
         shared.send(Cmd::Refresh);
     }
 
+    // 没带命令行文件、也不是 headless 时，接着上次的队列
+    let headless = args.iter().any(|a| a == "--headless");
+    if paths.is_empty() && !headless && config.restore_queue {
+        if let Some(saved) = session::load() {
+            if let Ok(mut pl) = shared.playlist.lock() {
+                let (shuffle, repeat) = (pl.shuffle, pl.repeat);
+                let last = saved.playing.or(saved.selected);
+                *pl = saved;
+                pl.shuffle = shuffle;
+                pl.repeat = repeat;
+                // 恢复成「停在那儿」：不自动出声，光标落在上次那首，
+                // 点播放就从它继续，免得一开窗先响一声。
+                pl.playing = None;
+                pl.selected = last.filter(|i| *i < pl.entries.len());
+                log::info!("已恢复上次的播放队列：{} 首", pl.entries.len());
+            }
+        }
+    }
+
     let port = ipc_server::serve(shared.clone()).unwrap_or(0);
 
     // 无界面模式：只跑引擎 + 控制服务，方便脚本/CI 验证 audtool 协议
-    if args.iter().any(|a| a == "--headless") {
+    if headless {
         log::info!("headless 模式，控制端口 {port}，用 audtool 操作或 quit 退出");
         while !shared.is_shutdown() {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -85,8 +105,13 @@ fn run() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // 上次退出时的窗口尺寸优先，没有就用默认 1180×720
+    let inner = config
+        .window_size
+        .map(|[w, h]| [w.clamp(520.0, 10000.0), h.clamp(130.0, 10000.0)])
+        .unwrap_or([1180.0, 720.0]);
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 720.0])
+        .with_inner_size(inner)
         .with_min_inner_size([520.0, 130.0])
         .with_icon(AppIcon::build())
         .with_title(format!("Audacious RS {}", audcore::VERSION));

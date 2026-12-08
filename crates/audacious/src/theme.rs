@@ -343,16 +343,45 @@ fn fonts_monospace_hack(style: &mut egui::Style) {
     );
 }
 
+/// 单个字符的估算宽度：中文/全角按一个字宽算，西文按比例字宽算。
+///
+/// 早先整段都按 `0.68 × 字号` 估，中文标题会被严重低估——
+/// 窗口拉宽后专辑列看起来能放下 33 个字，实际只能放 22 个，文字就压到时长列上。
+fn char_width(ch: char, font_size: f32) -> f32 {
+    let w = ch as u32;
+    let wide = (0x1100..=0x115F).contains(&w)
+        || (0x2E80..=0xA4CF).contains(&w)
+        || (0xAC00..=0xD7A3).contains(&w)
+        || (0xF900..=0xFAFF).contains(&w)
+        || (0xFE30..=0xFE6F).contains(&w)
+        || (0xFF00..=0xFF60).contains(&w)
+        || (0xFFE0..=0xFFE6).contains(&w);
+    if wide {
+        font_size
+    } else {
+        font_size * 0.55
+    }
+}
+
 /// 按可用宽度估算截断，避免长标题撑破列。
 pub fn fit_text(text: &str, width: f32, font_size: f32) -> String {
-    let approx_char = font_size * 0.68;
-    let max_chars = (width / approx_char).max(1.0) as usize;
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
+    let ellipsis = char_width('…', font_size);
+    let mut used = 0.0;
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in text.chars() {
+        let w = char_width(ch, font_size);
+        if used + w + ellipsis > width {
+            truncated = true;
+            break;
+        }
+        used += w;
+        out.push(ch);
     }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
+    if truncated {
+        // 一个都放不下时也要给个省略号，免得整列空白
+        out.push('…');
+    }
     out
 }
 
@@ -388,5 +417,32 @@ mod cover_accent_tests {
     fn gray_cover_has_no_accent() {
         let png = solid(128, 128, 128);
         assert!(accent_from_image(&png, false).is_none(), "灰封面不该挑出颜色");
+    }
+}
+
+#[cfg(test)]
+mod fit_text_tests {
+    use super::fit_text;
+
+    #[test]
+    fn chinese_counts_as_full_width() {
+        // 271px 宽、12px 字号：中文只能放 22 个字（含省略号），不能再按 33 个估
+        let text = "夹带私货？放飞自我？过去的教材有多牛？【阿Test正经比比】";
+        let out = fit_text(text, 271.0, 12.0);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 23, "实际 {} 个字", out.chars().count());
+    }
+
+    #[test]
+    fn latin_is_narrower() {
+        let text = "AS_UNIT_TEST_Redox_Thermodynamically_Stable";
+        let out = fit_text(text, 271.0, 12.0);
+        // 西文按 0.55 字宽算，同样 271px 能放四十多个字符
+        assert!(out.chars().count() > 30, "实际 {} 个字", out.chars().count());
+    }
+
+    #[test]
+    fn short_text_is_untouched() {
+        assert_eq!(fit_text("标题", 200.0, 12.0), "标题");
     }
 }

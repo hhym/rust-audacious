@@ -151,6 +151,9 @@ pub struct App {
     media_plugins: Vec<audplugins::OnlinePlugin>,
     /// 给引擎用的插件注册表：播放前重新解析在线地址时按名字查找
     plugin_registry: std::sync::Arc<std::sync::Mutex<Vec<audplugins::OnlinePlugin>>>,
+    /// 队列快照的上次落盘时间与内容指纹
+    persist_at: Instant,
+    persist_sig: u64,
     /// 待确认删除的插件：(显示名, 文件或目录, 插件 id)
     plugin_delete: Option<(String, std::path::PathBuf, Option<String>)>,
     /// 删除时是否连登录数据一起清
@@ -318,6 +321,8 @@ impl App {
             plugins: Vec::new(),
             media_plugins: Vec::new(),
             plugin_registry: registry.clone(),
+            persist_at: Instant::now(),
+            persist_sig: 0,
             plugin_delete: None,
             ffmpeg_confirm_uninstall: false,
             plugin_delete_clear: false,
@@ -848,7 +853,9 @@ impl eframe::App for App {
             let size = if self.config.mini {
                 vec2(420.0, 140.0)
             } else {
-                vec2(1180.0, 720.0)
+                // 退出迷你模式回到上次的窗口尺寸
+                let [w, h] = self.config.window_size.unwrap_or([1180.0, 720.0]);
+                vec2(w, h)
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
@@ -941,6 +948,10 @@ impl eframe::App for App {
         if self.shared.is_shutdown() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+
+        // 关窗、退出前把队列和窗口尺寸存下来，别等下一轮定时
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        self.persist_session(ctx, closing || self.shared.is_shutdown());
 
         // 50ms 一帧，频谱与进度足够顺滑，又不至于空转
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -2130,6 +2141,64 @@ impl App {
         ui.spacing_mut().scroll.foreground_color = true;
     }
 
+    /// 队列内容指纹：条目、正在播放的行、顺序都算在内。
+    fn playlist_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Ok(pl) = self.shared.playlist.lock() else {
+            return 0;
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pl.entries.len().hash(&mut h);
+        pl.playing.hash(&mut h);
+        for e in &pl.entries {
+            e.path.hash(&mut h);
+            e.title.hash(&mut h);
+            e.plugin.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// 定期/临退出时把队列快照与窗口尺寸落盘。
+    ///
+    /// `force` 用于关窗那一帧：不管定时器，立刻写。
+    fn persist_session(&mut self, ctx: &egui::Context, force: bool) {
+        let due = force || self.persist_at.elapsed() >= Duration::from_secs(2);
+        if !due {
+            return;
+        }
+        self.persist_at = Instant::now();
+
+        // 窗口尺寸：只在非迷你模式下记，迷你窗是临时状态
+        if !self.config.mini {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                let size = [rect.width(), rect.height()];
+                let changed = match self.config.window_size {
+                    Some(old) => (old[0] - size[0]).abs() > 1.0 || (old[1] - size[1]).abs() > 1.0,
+                    None => true,
+                };
+                if changed {
+                    self.config.window_size = Some(size);
+                    if let Err(err) = self.config.save() {
+                        log::warn!("保存窗口尺寸失败：{err}");
+                    }
+                }
+            }
+        }
+
+        // 队列：没变就不写盘
+        let sig = self.playlist_signature();
+        if !force && sig == self.persist_sig {
+            return;
+        }
+        self.persist_sig = sig;
+        let (pl, position) = {
+            let pl = self.shared.playlist();
+            let position = self.shared.state().position;
+            (pl, position)
+        };
+        crate::session::save(&pl, position);
+    }
+
     fn settings_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let mut open = self.show_settings;
         let mut changed = false;
@@ -2194,6 +2263,21 @@ impl App {
                 {
                     self.config.eq_enabled = eq;
                     self.shared.eq.set_enabled(eq);
+                    changed = true;
+                }
+                let mut restore = self.config.restore_queue;
+                if ui
+                    .checkbox(
+                        &mut restore,
+                        self.t("启动时恢复上次的播放队列", "Restore last playlist on start"),
+                    )
+                    .on_hover_text(self.t(
+                        "队列存在 queue.json，在线曲目连插件出处一起记住；关掉后每次开都是空列表。",
+                        "Saved to queue.json along with each online track's plugin.",
+                    ))
+                    .changed()
+                {
+                    self.config.restore_queue = restore;
                     changed = true;
                 }
 

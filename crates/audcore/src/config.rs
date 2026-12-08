@@ -117,6 +117,16 @@ pub struct Config {
     /// 停用（不参与批量检测/单测）的在线插件路径
     #[serde(default)]
     pub disabled_plugins: Vec<PathBuf>,
+    /// 上次退出时的窗口内尺寸（宽、高）；迷你模式下不记
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
+    /// 启动时恢复上次的播放队列（含在线曲目的出处）
+    #[serde(default = "default_restore_queue")]
+    pub restore_queue: bool,
+}
+
+fn default_restore_queue() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -135,6 +145,8 @@ impl Default for Config {
             lyric_align: 0,
             lyric_karaoke: false,
             disabled_plugins: Vec::new(),
+            window_size: None,
+            restore_queue: true,
         }
     }
 }
