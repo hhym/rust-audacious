@@ -26,3 +26,6 @@ base64 = "0.22"
 qrcode = "0.14"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "gzip"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+souvlaki = "0.9"
