@@ -77,7 +77,8 @@ fn run() -> eframe::Result<()> {
     // 没带命令行文件、也不是 headless 时，接着上次的队列
     let headless = args.iter().any(|a| a == "--headless");
     if paths.is_empty() && !headless && config.restore_queue {
-        if let Some(saved) = session::load() {
+        if let Some((saved, position)) = session::load() {
+            let mut resume: Option<(usize, f64)> = None;
             if let Ok(mut pl) = shared.playlist.lock() {
                 let (shuffle, repeat) = (pl.shuffle, pl.repeat);
                 let last = saved.playing.or(saved.selected);
@@ -88,7 +89,23 @@ fn run() -> eframe::Result<()> {
                 // 点播放就从它继续，免得一开窗先响一声。
                 pl.playing = None;
                 pl.selected = last.filter(|i| *i < pl.entries.len());
-                log::info!("已恢复上次的播放队列：{} 首", pl.entries.len());
+                // 上次停在 3 秒之后才值得续播，太靠前就直接从头放
+                if let Some(i) = pl.selected {
+                    if position > 3.0 {
+                        resume = Some((i, position));
+                    }
+                }
+                log::info!(
+                    "已恢复上次的播放队列：{} 首{}",
+                    pl.entries.len(),
+                    match resume {
+                        Some((_, pos)) => format!("，进度 {:.0}s", pos),
+                        None => String::new(),
+                    }
+                );
+            }
+            if let Some((index, position)) = resume {
+                shared.set_resume(index, position);
             }
         }
     }

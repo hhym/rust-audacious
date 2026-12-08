@@ -51,11 +51,11 @@ pub fn save(playlist: &Playlist, position: f64) {
     }
 }
 
-/// 读回上次的队列；文件不存在或解析不了就当没有。
-pub fn load() -> Option<Playlist> {
+/// 读回上次的队列与播放进度；文件不存在或解析不了就当没有。
+pub fn load() -> Option<(Playlist, f64)> {
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<SessionFile>(&text) {
-        Ok(data) if !data.playlist.entries.is_empty() => Some(data.playlist),
+        Ok(data) if !data.playlist.entries.is_empty() => Some((data.playlist, data.position)),
         Ok(_) => None,
         Err(err) => {
             log::warn!("队列快照解析失败，忽略：{err}");

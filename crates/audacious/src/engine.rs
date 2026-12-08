@@ -130,6 +130,8 @@ pub struct Shared {
     pub shutdown: Arc<AtomicBool>,
     /// 在线曲目重新解析（插件装好之后由 UI 注入）
     resolver: Arc<Mutex<Option<MediaResolver>>>,
+    /// 上次退出时播到第几秒：启动恢复队列后交给 UI，等这首真正开播再 seek
+    resume: Arc<Mutex<Option<(usize, f64)>>>,
     tx: Sender<Cmd>,
 }
 
@@ -157,6 +159,7 @@ impl Shared {
             spectrum: spectrum.clone(),
             shutdown: Arc::new(AtomicBool::new(false)),
             resolver: resolver.clone(),
+            resume: Arc::new(Mutex::new(None)),
             tx,
         };
 
@@ -188,6 +191,18 @@ impl Shared {
 
     pub fn state(&self) -> PlaybackState {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// 记下「上次播到哪首的第几秒」，等恢复队列后由 UI 取走。
+    pub fn set_resume(&self, index: usize, position: f64) {
+        if let Ok(mut slot) = self.resume.lock() {
+            *slot = Some((index, position));
+        }
+    }
+
+    /// 取一次就清掉，避免每帧重复 seek。
+    pub fn take_resume(&self) -> Option<(usize, f64)> {
+        self.resume.lock().ok().and_then(|mut g| g.take())
     }
 
     /// UI 加载完插件后把「重新取地址」的能力交给引擎。

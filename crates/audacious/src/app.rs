@@ -154,6 +154,8 @@ pub struct App {
     /// 队列快照的上次落盘时间与内容指纹
     persist_at: Instant,
     persist_sig: u64,
+    /// 启动恢复的那首还等着续播：(行号, 秒)。它一开始播就 Seek 过去，用完即清
+    resume_at: Option<(usize, f64)>,
     /// 待确认删除的插件：(显示名, 文件或目录, 插件 id)
     plugin_delete: Option<(String, std::path::PathBuf, Option<String>)>,
     /// 删除时是否连登录数据一起清
@@ -310,6 +312,8 @@ impl App {
             std::sync::mpsc::channel::<(String, Result<Vec<u8>, String>)>();
         let registry: std::sync::Arc<std::sync::Mutex<Vec<audplugins::OnlinePlugin>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // 启动时恢复的「播到第几秒」先取出来，等这首真正开播再 seek
+        let shared_resume = shared.take_resume();
         let mut app = App {
             state: shared.state(),
             playlist: shared.playlist(),
@@ -335,6 +339,7 @@ impl App {
             plugin_registry: registry.clone(),
             persist_at: Instant::now(),
             persist_sig: 0,
+            resume_at: shared_resume,
             plugin_delete: None,
             ffmpeg_confirm_uninstall: false,
             plugin_delete_clear: false,
@@ -692,6 +697,7 @@ impl App {
     fn sync(&mut self) {
         self.state = self.shared.state();
         self.playlist = self.shared.playlist();
+        self.apply_resume();
         if self.last_spectrum.elapsed() >= Duration::from_millis(50) {
             self.last_spectrum = Instant::now();
             let fresh = self
@@ -711,6 +717,38 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 恢复的那首真正开播后，跳到上次的位置。只用一次。
+    ///
+    /// 放在 sync 里而不是播放按钮里：不管用户是按播放、双击还是按空格，
+    /// 只要开播的是同一首就续上；播的是别的歌就放弃这次续播。
+    fn apply_resume(&mut self) {
+        let Some((index, position)) = self.resume_at else {
+            return;
+        };
+        if self.state.status != Status::Playing || self.state.current != Some(index) {
+            // 用户先播了别的歌，那这次续播就不要了
+            if self.state.current.is_some() && self.state.current != Some(index) {
+                self.resume_at = None;
+            }
+            return;
+        }
+        // 等解码器真的跑起来（位置开始走了）再 seek，不然刚 start 就跳会白跳一次
+        if self.state.position < 0.2 {
+            return;
+        }
+        // 已经快到结尾了就别续播，直接从头放更合理
+        if self.state.length > 5.0 && position > self.state.length - 3.0 {
+            self.resume_at = None;
+            return;
+        }
+        // 已经在这个位置附近（或超过）就别再跳，免得拖住用户的操作
+        if self.state.position + 2.0 < position {
+            self.shared.send(Cmd::Seek(position));
+            log::info!("续播：第 {} 首从 {:.0}s 继续", index + 1, position);
+        }
+        self.resume_at = None;
     }
 
     fn add_paths(&mut self, paths: &[PathBuf]) {
