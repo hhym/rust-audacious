@@ -12,6 +12,7 @@ mod login;
 mod media_keys;
 mod session;
 mod theme;
+mod tray;
 
 use audcore::Config;
 use engine::{Cmd, Shared};
@@ -113,6 +114,7 @@ fn run() -> eframe::Result<()> {
 
     let port = ipc_server::serve(shared.clone()).unwrap_or(0);
     media_keys::spawn(shared.clone());
+    tray::spawn(shared.clone());
 
     // 无界面模式：只跑引擎 + 控制服务，方便脚本/CI 验证 audtool 协议
     if headless {

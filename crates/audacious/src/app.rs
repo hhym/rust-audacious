@@ -1005,6 +1005,20 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        // 托盘菜单：显示 / 最小化 / 退出，都在这里落到具体窗口动作
+        let tray = crate::tray::take_signals();
+        if tray.show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if tray.minimize {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if tray.close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         // 关窗、退出前把队列和窗口尺寸存下来，别等下一轮定时
         let closing = ctx.input(|i| i.viewport().close_requested());
         self.persist_session(ctx, closing || self.shared.is_shutdown());
