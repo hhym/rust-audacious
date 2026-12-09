@@ -437,7 +437,8 @@ pub fn write_index(tracks: &[LocalTrack]) -> std::io::Result<usize> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+    // LRCLib 的 read-index helper 解的是 {"tracks":[...]}，裸数组会被 Go 侧直接判错
+    let text = serde_json::to_string(&json!({ "tracks": rows })).unwrap_or_else(|_| "{\"tracks\":[]}".into());
     std::fs::write(&file, text)?;
     Ok(rows.len())
 }
