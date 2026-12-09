@@ -155,15 +155,25 @@ pub fn open(url: &str) -> anyhow::Result<StreamSource> {
     let _ = std::thread::Builder::new()
         .name("radio-stream".into())
         .spawn(move || loop {
+            let started = std::time::Instant::now();
             let packet = match format.next_packet() {
                 Ok(packet) => packet,
-                Err(_) => break,
+                Err(err) => {
+                    log::warn!("电台流读取结束：{err}");
+                    break;
+                }
             };
+            if started.elapsed().as_millis() > 800 {
+                log::warn!("电台流取包卡了 {}ms", started.elapsed().as_millis());
+            }
             let audio = match decoder.decode(&packet) {
                 Ok(audio) => audio,
                 // 坏帧跳过，直播流里很常见
                 Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
-                Err(_) => break,
+                Err(err) => {
+                    log::warn!("电台流解码结束：{err}");
+                    break;
+                }
             };
             let spec = *audio.spec();
             let frames = audio.frames() as u64;
@@ -279,7 +289,8 @@ mod tests {
         let url = std::env::var("RADIO_URL")
             .unwrap_or_else(|_| "https://lhttp.qtfm.cn/live/20500172/64k.mp3".into());
         let source = open(&url).expect("打开直播流失败");
-        let want = (source.sample_rate() as usize * source.channels() as usize) * 5;
+        let secs: usize = std::env::var("RADIO_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let want = (source.sample_rate() as usize * source.channels() as usize) * secs;
         let started = std::time::Instant::now();
         let got = source.take(want).count();
         println!(

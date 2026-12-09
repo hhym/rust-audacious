@@ -523,6 +523,11 @@ struct Engine {
     null: Option<NullPlayer>,
     /// 当前放的是电台流：没有时长、不能 seek
     stream_playing: bool,
+    /// 电台断流检测：位置多久没动就重连
+    stream_mark: f64,
+    stream_mark_at: std::time::Instant,
+    /// 断流重连的等待时长，连不上就翻倍，最长 60 秒
+    stream_wait_secs: u64,
 }
 
 impl Engine {
@@ -546,6 +551,9 @@ impl Engine {
             output: None,
             device_failed: false,
             stream_playing: false,
+            stream_mark: 0.0,
+            stream_mark_at: std::time::Instant::now(),
+            stream_wait_secs: 12,
             sink: None,
             null: None,
         }
@@ -891,6 +899,22 @@ impl Engine {
         }
     }
 
+    /// 断流重连：还是同一台，重开一次流。
+    fn reconnect_stream(&mut self) {
+        let index = self.state.lock().ok().and_then(|s| s.current);
+        let Some(index) = index else { return };
+        let entry = self
+            .playlist
+            .lock()
+            .ok()
+            .and_then(|pl| pl.get(index).cloned());
+        let Some(entry) = entry else { return };
+        self.stream_mark = 0.0;
+        self.stream_mark_at = std::time::Instant::now();
+        self.stream_wait_secs = (self.stream_wait_secs * 2).min(60);
+        self.start_stream(index, &entry);
+    }
+
     fn try_stream_start(&mut self, url: &str) -> anyhow::Result<(Sink, u32)> {
         if self.output.is_none() && !self.device_failed {
             match OutputStream::try_default() {
@@ -990,6 +1014,31 @@ impl Engine {
             Err(_) => return,
         };
         if status != Status::Playing {
+            return;
+        }
+
+        // 电台：位置不动就是断流（CDN 会挂住不发数据），到点自动重连同一台
+        if self.stream_playing {
+            let pos = match &self.sink {
+                Some(sink) => sink.get_pos().as_secs_f64(),
+                None => 0.0,
+            };
+            if let Ok(mut st) = self.state.lock() {
+                st.position = pos;
+            }
+            if pos > self.stream_mark + 0.2 {
+                self.stream_mark = pos;
+                self.stream_mark_at = std::time::Instant::now();
+                self.stream_wait_secs = 12;
+            } else if self.stream_mark_at.elapsed()
+                > std::time::Duration::from_secs(self.stream_wait_secs)
+            {
+                log::warn!("电台 {} 秒没有前进，重新连接", self.stream_mark_at.elapsed().as_secs());
+                if let Ok(mut st) = self.state.lock() {
+                    st.message = "电台断流，正在重连…".into();
+                }
+                self.reconnect_stream();
+            }
             return;
         }
 
