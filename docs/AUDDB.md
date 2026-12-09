@@ -98,7 +98,7 @@ ok   mode=0 CUE 拆成 3 轨 / 三轨 1.0 / 位置推进 / 播第一轨 / 轨内
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 在 Windows 上仍拿不到**：ddb-rs 的 Windows 侧只走 Rust 解码，C 插件 ABI 那条路没打通。
-- **依赖是相对路径**：`crates/auddb/Cargo.toml` 指向 `../../../ddb-rs/crates/*`，只在当前工作区布局下成立。要发布得把 ddb-rs 发成 crate 或 vendor 进来。
+- **依赖已 vendored**：`ddb-abi`、`ddb-engine` 已放进本仓库 `crates/` 下，`crates/auddb` 依赖 `../ddb-abi`、`../ddb-engine`，clone 后直接可编；`ddb-host`（C 插件 ABI 那套）没有引入，`open_decoder` 由 auddb 自带 20 行实现。
 - **真机出声没验**：这台机器没声卡，只验到"解码 + 时间轴 + 分轨行为"，没验"输出到喇叭"。
 - **CUE 的 `INDEX 00` pre-gap 没处理**：ddb-rs 的 `cue.rs` 只认 `INDEX 01` 当起点，pre-gap 归前一轨。真实发片里 pre-gap 常用来放上一轨的尾音，这一块需要单独对齐。
 - **多 FILE 的 CUE 不支持**：一个 CUE 里写多个 `FILE`（每轨一个文件）现在只取第一个音频，因为 `ddb-engine::cue::CueSheet` 只有一个 `file` 字段。
