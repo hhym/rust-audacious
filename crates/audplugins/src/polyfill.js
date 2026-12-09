@@ -1278,6 +1278,58 @@
     };
   }
 
+  // 浏览器老接口 base64：不少插件拿 atob 解接口返回的密文
+  var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (typeof global.atob === "undefined") {
+    global.atob = function atob(input) {
+      var s = String(input === undefined || input === null ? "" : input)
+        .replace(/[\t\n\f\r ]/g, "")
+        .replace(/-/g, "+")
+        .replace(/_/g, "/");
+      var cut = s.indexOf("=");
+      if (cut !== -1) s = s.slice(0, cut);
+      var out = "";
+      var bits = 0;
+      var acc = 0;
+      for (var i = 0; i < s.length; i++) {
+        var v = B64_CHARS.indexOf(s.charAt(i));
+        if (v < 0) {
+          throw new RangeError("Failed to execute 'atob': 输入里有非 base64 字符");
+        }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out += String.fromCharCode((acc >> bits) & 0xff);
+        }
+      }
+      return out;
+    };
+  }
+  if (typeof global.btoa === "undefined") {
+    global.btoa = function btoa(input) {
+      var s = String(input === undefined || input === null ? "" : input);
+      var out = "";
+      var bits = 0;
+      var acc = 0;
+      for (var i = 0; i < s.length; i++) {
+        var code = s.charCodeAt(i);
+        if (code > 0xff) {
+          throw new RangeError("Failed to execute 'btoa': 只接受 0-255 的字符");
+        }
+        acc = (acc << 8) | code;
+        bits += 8;
+        while (bits >= 6) {
+          bits -= 6;
+          out += B64_CHARS.charAt((acc >> bits) & 0x3f);
+        }
+      }
+      if (bits > 0) out += B64_CHARS.charAt((acc << (6 - bits)) & 0x3f);
+      while (out.length % 4 !== 0) out += "=";
+      return out;
+    };
+  }
+
   // MyGo 宿主环境里也需要 CryptoJS（AES-ECB 等），这里顺便暴露成全局
   global.CryptoJS = CryptoJS;
 
