@@ -5460,18 +5460,25 @@ impl App {
                     .to_string(),
             );
         }
-        let item = serde_json::json!({
-            "id": entry.path.to_string_lossy(),
-            "path": entry.path.to_string_lossy(),
-            "title": entry.display_title(),
-            "artist": entry.display_artist(),
-            "album": entry.display_album(),
-            "duration": entry.length,
-            "source": "local",
-        });
+        let (title, artist) =
+            audplugins::local::split_title_artist(&entry.display_title(), &entry.artist);
         let mut last = String::new();
         for plugin in plugins {
             let name = plugin.name();
+            // 有的歌词插件（LRCLib）自己给曲库条目算了 id，认不出文件路径：
+            // 先问一遍它的曲库，按标题把 id 换成它能查的那个
+            let plugin_id = Self::plugin_local_id(plugin, &title).unwrap_or_else(|| {
+                entry.path.to_string_lossy().to_string()
+            });
+            let item = serde_json::json!({
+                "id": plugin_id,
+                "path": entry.path.to_string_lossy(),
+                "title": title,
+                "artist": artist,
+                "album": entry.display_album(),
+                "duration": entry.length,
+                "source": "local",
+            });
             let found = plugin
                 .lyric(&item)
                 .map_err(|e| e.to_string())
@@ -5486,6 +5493,24 @@ impl App {
             }
         }
         Err(format!("本地没有歌词，歌词插件也没查到（{last}）"))
+    }
+
+    /// 在插件的曲库里按标题找它自己的 id（LRCLib 的 helper 会给每个文件算一个 hash id）。
+    fn plugin_local_id(plugin: &audplugins::OnlinePlugin, title: &str) -> Option<String> {
+        if !plugin.supports_home() {
+            return None;
+        }
+        let page = plugin.home().ok()?;
+        for section in &page.sections {
+            for track in &section.tracks {
+                if track["title"].as_str().unwrap_or("") == title {
+                    if let Some(id) = track["id"].as_str() {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn start_lyric_load(&mut self) {

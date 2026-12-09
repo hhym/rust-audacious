@@ -413,6 +413,28 @@ mod tests {
 /// 歌词插件（LRCLib Lyrics 这类）按 id 去这张表里查标题 / 艺人 / 时长，
 /// 所以本地歌想用插件找歌词，这张表必须先落地。id 直接用文件路径，
 /// 和宿主调用 `lyrics({ id })` 时传的值一致。
+/// 国内老曲库常见「0091董文华 - 军港之夜」这种文件名，ID3 里艺人常是空的。
+/// 拆出干净的艺人和歌名，在线歌词库（LRCLib）才搜得到。
+pub fn split_title_artist(title: &str, artist: &str) -> (String, String) {
+    let artist = artist.trim();
+    if !artist.is_empty() && artist != "—" {
+        return (title.trim().to_string(), artist.to_string());
+    }
+    let mut rest = title.trim();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        rest = rest[digits.len()..].trim_start();
+    }
+    if let Some((left, right)) = rest.split_once(" - ") {
+        let left = left.trim();
+        let right = right.trim();
+        if !left.is_empty() && !right.is_empty() {
+            return (right.to_string(), left.to_string());
+        }
+    }
+    (title.trim().to_string(), String::new())
+}
+
 pub fn write_index(tracks: &[LocalTrack]) -> std::io::Result<usize> {
     let file = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -423,13 +445,15 @@ pub fn write_index(tracks: &[LocalTrack]) -> std::io::Result<usize> {
         .iter()
         .map(|track| {
             let path = track.path.to_string_lossy().to_string();
+            let (title, artist) = split_title_artist(&track.title, &track.artist);
             json!({
                 "id": path,
                 "path": path,
-                "title": track.title,
-                "artist": track.artist,
+                "title": title,
+                "artist": artist,
                 "album": track.album,
-                "duration": track.length.unwrap_or(0.0),
+                // helper 侧 duration 是 int64（秒），带小数会被 Go 判成类型错误
+                "duration": track.length.unwrap_or(0.0).round() as i64,
                 "cover": "",
             })
         })

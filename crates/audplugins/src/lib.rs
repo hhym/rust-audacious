@@ -938,7 +938,9 @@ fn native_spawn_read_line(
         }
     };
     match read {
-        Ok(0) => Err(js_err("host.spawn.readLine: 进程已退出")),
+        // 进程正常结束（EOF）：按约定给空串，插件那边 `while ((line = await p.readLine()))` 才能收尾；
+        // 抛异常会让一整个「读索引」流程被判失败
+        Ok(0) => Ok(boa_engine::JsValue::from(boa_engine::JsString::from(""))),
         Ok(_) => Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
             line.trim_end_matches(['\n', '\r']).to_string(),
         ))),
