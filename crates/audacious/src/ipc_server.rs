@@ -198,6 +198,8 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
                 let path = PathBuf::from(path);
                 if path.is_dir() {
                     added += add_folder(&mut pl, &path);
+                } else if is_cue(&path) {
+                    added += add_cue(&mut pl, &path);
                 } else if audcore::tags::is_audio_file(&path) {
                     pl.add_path(&path);
                     added += 1;
@@ -381,6 +383,36 @@ pub fn collect_audio_files_with(
     }
 }
 
+/// 扩展名是不是 CUE 表。
+pub fn is_cue(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cue"))
+        .unwrap_or(false)
+}
+
+/// 把一张 CUE 拆成 N 轨加进列表，返回轨数。
+///
+/// 入列表的是 CUE 里 `FILE` 行指向的**那个音频文件**，每条笔记住自己的
+/// `[start, end)`；播放时由引擎按区间裁，列表里看到的是 N 首独立的歌。
+/// 失败只警告不入列——一张坏 CUE 不该让整批添加失败。
+pub fn add_cue(pl: &mut audcore::Playlist, cue: &std::path::Path) -> usize {
+    match auddb::cue_tracks(cue) {
+        Ok(tracks) => {
+            let mut n = 0;
+            for t in tracks {
+                pl.add_range(&t.audio, t.start, t.end, &t.title, &t.artist);
+                n += 1;
+            }
+            n
+        }
+        Err(err) => {
+            log::warn!("CUE 解析失败 {}：{err}", cue.display());
+            0
+        }
+    }
+}
+
 fn add_folder(pl: &mut audcore::Playlist, dir: &std::path::Path) -> usize {
     let mut count = 0;
     let Ok(read_dir) = std::fs::read_dir(dir) else {
@@ -390,6 +422,8 @@ fn add_folder(pl: &mut audcore::Playlist, dir: &std::path::Path) -> usize {
         let path = entry.path();
         if path.is_dir() {
             count += add_folder(pl, &path);
+        } else if is_cue(&path) {
+            count += add_cue(pl, &path);
         } else if audcore::tags::is_audio_file(&path) {
             pl.add_path(&path);
             count += 1;
@@ -404,6 +438,8 @@ pub fn add_paths(playlist: &mut audcore::Playlist, paths: &[PathBuf]) -> usize {
     for path in paths {
         if path.is_dir() {
             added += add_folder(playlist, path);
+        } else if is_cue(path) {
+            added += add_cue(playlist, path);
         } else if audcore::tags::is_audio_file(path) {
             playlist.add_path(path);
             added += 1;

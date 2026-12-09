@@ -847,7 +847,11 @@ impl App {
             };
             let before = pl.len();
             for f in &files {
-                pl.add_path(f);
+                if crate::ipc_server::is_cue(f) {
+                    crate::ipc_server::add_cue(&mut pl, f);
+                } else {
+                    pl.add_path(f);
+                }
             }
             pl.len().saturating_sub(before)
         };
@@ -2741,6 +2745,7 @@ impl App {
             format,
             plugin: None,
             item: None,
+            range: None,
         };
         let title = entry.display_title();
         let index = match self.shared.playlist.lock() {
@@ -4407,6 +4412,7 @@ fn remote_entry(item: &serde_json::Value, url: &str, plugin: Option<&str>) -> au
         // 记下来源：地址过期后靠这两个字段回插件重新解析
         plugin: plugin.map(|s| s.to_string()),
         item: Some(item.clone()),
+        range: None,
     }
 }
 
@@ -6720,6 +6726,7 @@ impl App {
                         format: "电台流".into(),
                         plugin: Some(crate::stream::RADIO_PLUGIN.to_string()),
                         item: None,
+                        range: None,
                     }),
                 }),
                 Err(_) => None,

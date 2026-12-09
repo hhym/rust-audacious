@@ -1,0 +1,16 @@
+[package]
+name = "auddb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "把 ddb 的解码内核（symphonia + CUE 分轨 + 区间解码）接成 rodio Source（只换解码，不换输出）"
+
+[dependencies]
+rodio = "0.20"
+anyhow.workspace = true
+log.workspace = true
+
+# ddb 解码内核的三个 crate 已 vendored 到本仓库的 crates/ 下（ddb-abi / ddb-engine），
+# 因此 auddb 不依赖任何外部工作区，clone 下来直接能编。
+ddb-abi = { path = "../ddb-abi" }
+ddb-engine = { path = "../ddb-engine" }

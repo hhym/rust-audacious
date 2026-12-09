@@ -231,6 +231,10 @@ struct SymSource {
     index: usize,
     finished: bool,
     duration: Option<Duration>,
+    /// CUE 分轨区间（绝对秒）。整文件播放为 None。
+    range: Option<(f64, Option<f64>)>,
+    /// 区间模式还剩多少样本可放；到 0 就结束，不靠解码器自己到不了尾
+    remaining: Option<u64>,
 }
 
 impl SymSource {
@@ -278,9 +282,34 @@ impl SymSource {
             index: 0,
             finished: false,
             duration,
+            range: None,
+            remaining: None,
         };
         source.fill();
         Ok(source)
+    }
+
+    /// CUE 分轨：先跳到起点，再用样本计数卡住终点。
+    ///
+    /// 为什么用样本计数而不是"到点就停"：`symphonia` 的 seek 落在包边界上，
+    /// 按时间判断会在切点附近多放几十毫秒。样本数 = (end-start) * 采样率 * 声道，
+    /// 和 `ddb` 的 `RangeDecoder` 用同一套整数口径。
+    fn open_range(path: &Path, start: f64, end: Option<f64>) -> anyhow::Result<SymSource> {
+        let mut src = Self::open(path)?;
+        let rate = <Self as Source>::sample_rate(&src) as f64;
+        let ch = <Self as Source>::channels(&src) as f64;
+        let start = start.max(0.0);
+        if start > 0.0 {
+            <Self as Source>::try_seek(&mut src, Duration::from_secs_f64(start))
+                .map_err(|e| anyhow::anyhow!("区间起点跳转失败：{e}"))?;
+        }
+        src.range = Some((start, end));
+        src.remaining = end.map(|e| (((e - start).max(0.0)) * rate * ch).round() as u64);
+        src.duration = match end {
+            Some(e) => Some(Duration::from_secs_f64((e - start).max(0.0))),
+            None => src.duration.map(|d| d.saturating_sub(Duration::from_secs_f64(start))),
+        };
+        Ok(src)
     }
 
     /// 解一个包填进缓冲区；返回 false 表示已到结尾。
@@ -320,10 +349,16 @@ impl Iterator for SymSource {
     type Item = i16;
 
     fn next(&mut self) -> Option<i16> {
+        if matches!(self.remaining, Some(0)) {
+            return None;
+        }
         loop {
             if self.index < self.buffer.len() {
                 let sample = self.buffer[self.index];
                 self.index += 1;
+                if let Some(r) = self.remaining.as_mut() {
+                    *r -= 1;
+                }
                 return Some(sample);
             }
             if !self.fill() {
@@ -351,12 +386,26 @@ impl Source for SymSource {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        // 区间模式下 `pos` 是"这一轨里的第几秒"，解码器要的是文件里的绝对秒。
+        let (abs, rel) = match self.range {
+            Some((start, end)) => {
+                let rel = pos.as_secs_f64().max(0.0);
+                let abs = start + rel;
+                if let Some(e) = end {
+                    if abs > e + 1e-6 {
+                        return Err(SeekError::NotSupported { underlying_source: "SymSource::range" });
+                    }
+                }
+                (abs, rel)
+            }
+            None => (pos.as_secs_f64(), pos.as_secs_f64()),
+        };
         let seeked = self
             .format
             .seek(
                 symphonia::core::formats::SeekMode::Accurate,
                 SeekTo::Time {
-                    time: pos.as_secs_f64().into(),
+                    time: abs.into(),
                     track_id: Some(self.track_id),
                 },
             )
@@ -365,12 +414,69 @@ impl Source for SymSource {
         self.finished = false;
         self.buffer.clear();
         self.index = 0;
+        if let Some(end) = self.range.and_then(|(_, e)| e) {
+            let rate = <Self as Source>::sample_rate(self) as f64;
+            let ch = <Self as Source>::channels(self) as f64;
+            self.remaining = Some((((end - abs).max(0.0)) * rate * ch).round() as u64);
+        } else if self.range.is_some() {
+            self.remaining = None;
+        }
+        let _ = rel;
         self.fill();
         Ok(())
     }
 }
 
 /// 无设备时的静音解码器，按实时速度喂频谱。
+/// 静音解码（没有音频设备时的兜底）用的统一取样本接口。
+///
+/// 两种来源：symphonia/ffmpeg 的 `SymSource`，以及 `DDB_ENGINE=1` 时的 ddb 源。
+/// 抽这一层是因为 `NullPlayer` 的循环只需要"下一个样本 / 采样率 / 声道 / 时长 / 跳转"，
+/// 而这几个能力两边的类型名不一样（ddb 的跳转叫 `seek_to`、rodio 的 `try_seek` 返回 SeekError）。
+trait NullDecode: Send {
+    fn next_sample(&mut self) -> Option<i16>;
+    fn sample_rate_hz(&self) -> u32;
+    fn channel_count(&self) -> u16;
+    fn total_secs(&self) -> Option<f64>;
+    fn jump_to(&mut self, secs: f64) -> bool;
+}
+
+impl NullDecode for SymSource {
+    fn next_sample(&mut self) -> Option<i16> {
+        self.next()
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        <Self as Source>::sample_rate(self)
+    }
+    fn channel_count(&self) -> u16 {
+        <Self as Source>::channels(self)
+    }
+    fn total_secs(&self) -> Option<f64> {
+        <Self as Source>::total_duration(self).map(|d| d.as_secs_f64())
+    }
+    fn jump_to(&mut self, secs: f64) -> bool {
+        <Self as Source>::try_seek(self, Duration::from_secs_f64(secs)).is_ok()
+    }
+}
+
+impl NullDecode for auddb::DdbSource {
+    fn next_sample(&mut self) -> Option<i16> {
+        self.next()
+    }
+    fn sample_rate_hz(&self) -> u32 {
+        <Self as Source>::sample_rate(self)
+    }
+    fn channel_count(&self) -> u16 {
+        <Self as Source>::channels(self)
+    }
+    fn total_secs(&self) -> Option<f64> {
+        <Self as Source>::total_duration(self).map(|d| d.as_secs_f64())
+    }
+    fn jump_to(&mut self, secs: f64) -> bool {
+        self.seek_to(secs).is_ok()
+    }
+}
+
 struct NullPlayer {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -379,18 +485,50 @@ struct NullPlayer {
     done: Arc<AtomicBool>,
     rate: u32,
     length: f64,
+    /// 这条静音解码用的是 ddb 内核（`DDB_ENGINE=1` 且确实打开成功）
+    used_ddb: bool,
     handle: Option<JoinHandle<()>>,
 }
 
 impl NullPlayer {
-    fn start(path: PathBuf, spectrum: Arc<Mutex<SpectrumBuffer>>) -> anyhow::Result<NullPlayer> {
-        let (mut decoder, _played, _ff) = open_with_fallback(&path)?;
-        let rate = decoder.sample_rate().max(1);
-        let channels = decoder.channels().max(1) as usize;
-        let length = decoder
-            .total_duration()
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
+    fn start(
+        path: PathBuf,
+        range: Option<(f64, Option<f64>)>,
+        spectrum: Arc<Mutex<SpectrumBuffer>>,
+    ) -> anyhow::Result<NullPlayer> {
+        // 没有音频输出设备时也要走同一套解码选择：DDB_ENGINE=1 就是 ddb，否则 symphonia/ffmpeg。
+        // 否则"无设备环境"和"有设备环境"会解出不同的东西，验证与真机行为对不上。
+        let mut used_ddb = false;
+        let opened = |path: &Path| match range {
+            Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
+            None => auddb::DdbSource::open(path),
+        };
+        let mut decoder: Box<dyn NullDecode> = if std::env::var_os("DDB_ENGINE").is_some() {
+            match opened(&path) {
+                Ok(src) => {
+                    used_ddb = true;
+                    log::info!("静音解码使用 ddb 内核：{}", path.display());
+                    Box::new(src)
+                }
+                Err(err) => {
+                    log::warn!("ddb 打不开 {}（{err}），静音解码回退 symphonia/ffmpeg", path.display());
+                    let src = match range {
+                        Some((start, end)) => SymSource::open_range(&path, start, end)?,
+                        None => open_with_fallback(&path)?.0,
+                    };
+                    Box::new(src)
+                }
+            }
+        } else {
+            let src = match range {
+                Some((start, end)) => SymSource::open_range(&path, start, end)?,
+                None => open_with_fallback(&path)?.0,
+            };
+            Box::new(src)
+        };
+        let rate = decoder.sample_rate_hz().max(1);
+        let channels = decoder.channel_count().max(1) as usize;
+        let length = decoder.total_secs().unwrap_or(0.0);
 
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -420,7 +558,7 @@ impl NullPlayer {
                         break;
                     }
                     if let Some(target) = s_seek.lock().ok().and_then(|mut g| g.take()) {
-                        if decoder.try_seek(Duration::from_secs_f64(target)).is_ok() {
+                        if decoder.jump_to(target) {
                             s_frames.store((target * rate as f64) as u64, Ordering::Relaxed);
                             deadline = Instant::now() + Duration::from_secs_f64(block_secs);
                         }
@@ -433,7 +571,7 @@ impl NullPlayer {
 
                     let mut produced = 0usize;
                     for _ in 0..block * channels {
-                        match decoder.next() {
+                        match decoder.next_sample() {
                             Some(sample) => {
                                 accumulator += sample as f32 / 32768.0;
                                 in_channel += 1;
@@ -474,6 +612,7 @@ impl NullPlayer {
             done,
             rate,
             length,
+            used_ddb,
             handle: Some(handle),
         })
     }
@@ -523,6 +662,11 @@ struct Engine {
     null: Option<NullPlayer>,
     /// 当前放的是电台流：没有时长、不能 seek
     stream_playing: bool,
+    /// 走 ddb 解码时记下当前本地文件：rodio 的 try_seek 在 DdbSource 上返回 NotSupported，
+    /// seek 只能重开一个带 offset 的 Source（见 `seek`）。
+    ddb_path: Option<PathBuf>,
+    /// 走 ddb 时的 CUE 区间；seek 重开必须带上，否则跳转后会变成整文件从头放
+    ddb_range: Option<(f64, Option<f64>)>,
     /// 电台断流检测：位置多久没动就重连
     stream_mark: f64,
     stream_mark_at: std::time::Instant,
@@ -554,6 +698,8 @@ impl Engine {
             stream_mark: 0.0,
             stream_mark_at: std::time::Instant::now(),
             stream_wait_secs: 12,
+            ddb_path: None,
+            ddb_range: None,
             sink: None,
             null: None,
         }
@@ -673,6 +819,7 @@ impl Engine {
         }
         self.sink = None;
         self.null = None;
+        self.ddb_path = None;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -714,6 +861,7 @@ impl Engine {
         }
         self.sink = None;
         self.null = None;
+        self.ddb_path = None;
         self.stream_playing = false;
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Stopped;
@@ -729,6 +877,23 @@ impl Engine {
         }
         let length = self.state.lock().map(|s| s.length).unwrap_or(0.0);
         let target = pos.clamp(0.0, if length > 0.0 { length } else { pos.max(0.0) });
+        if let Some(path) = self.ddb_path.clone() {
+            // ddb 源不实现 try_seek：丢掉旧 sink，按新位置重开一个。
+            if let Some(old) = self.sink.take() {
+                old.stop();
+            }
+            match self.try_device_start_at(&path, Some(target), self.ddb_range) {
+                Ok((sink, info)) => {
+                    self.sink = Some(sink);
+                    if let Ok(mut st) = self.state.lock() {
+                        st.position = target;
+                        st.length = if info.length > 0.0 { info.length } else { st.length };
+                    }
+                }
+                Err(err) => log::warn!("ddb seek 失败：{err}"),
+            }
+            return;
+        }
         if let Some(sink) = &self.sink {
             if sink.try_seek(Duration::from_secs_f64(target)).is_ok() {
                 if let Ok(mut st) = self.state.lock() {
@@ -806,6 +971,7 @@ impl Engine {
             old.stop();
         }
         self.null = None;
+        self.ddb_path = None;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -818,7 +984,8 @@ impl Engine {
         let format;
         let message;
 
-        match self.try_device_start(&media_path) {
+        let range = entry.range.map(|r| (r.start, r.end));
+        match self.try_device_start_at(&media_path, None, range) {
             Ok((sink, info)) => {
                 self.sink = Some(sink);
                 sample_rate = info.sample_rate;
@@ -830,12 +997,20 @@ impl Engine {
             Err(err) => {
                 // 设备失败 → 静音解码兜底
                 log::warn!("音频输出不可用（{err}），改用静音解码");
-                match NullPlayer::start(media_path.clone(), self.spectrum.clone()) {
+                match NullPlayer::start(media_path.clone(), range, self.spectrum.clone()) {
                     Ok(player) => {
                         sample_rate = player.rate;
                         length = tagged_length(&entry, player.length);
-                        format = path_format(&media_path);
-                        message = format!("静音解码（无音频设备）：{}", entry.display_title());
+                        format = if player.used_ddb {
+                            format!("{} · ddb", path_format(&media_path))
+                        } else {
+                            path_format(&media_path)
+                        };
+                        message = if player.used_ddb {
+                            format!("静音解码（ddb 内核）：{}", entry.display_title())
+                        } else {
+                            format!("静音解码（无音频设备）：{}", entry.display_title())
+                        };
                         self.null = Some(player);
                     }
                     Err(err) => {
@@ -875,6 +1050,7 @@ impl Engine {
             old.stop();
         }
         self.null = None;
+        self.ddb_path = None;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -961,6 +1137,23 @@ impl Engine {
     }
 
     fn try_device_start(&mut self, path: &Path) -> anyhow::Result<(Sink, StreamInfo)> {
+        self.try_device_start_at(path, None, None)
+    }
+
+    /// `seek` 只在 ddb 路径下用到：rodio 的 `try_seek` 表达不了 ddb 的错误类型，
+    /// 所以跳转 = 重新开一个解码器再 `seek_to`。
+    fn try_device_start_at(
+        &mut self,
+        path: &Path,
+        seek: Option<f64>,
+        range: Option<(f64, Option<f64>)>,
+    ) -> anyhow::Result<(Sink, StreamInfo)> {
+        // 无头环境（云主机/CI）没有声卡，但 ALSA 的 null 设备会让 `try_default` 假成功：
+        // 拿到 Sink 后没人取样本，立刻 empty，于是"起播→判空→再起播"空转。
+        // 设 `AUDACIOUS_NO_AUDIO=1` 直接走静音解码，位置照正常时间轴推进，便于验收。
+        if std::env::var_os("AUDACIOUS_NO_AUDIO").is_some() {
+            anyhow::bail!("已禁用音频输出（AUDACIOUS_NO_AUDIO）");
+        }
         if self.output.is_none() && !self.device_failed {
             match OutputStream::try_default() {
                 Ok((stream, handle)) => self.output = Some((stream, handle)),
@@ -974,7 +1167,53 @@ impl Engine {
             anyhow::bail!("没有音频输出设备");
         };
 
-        let (decoder, _played, used_ffmpeg) = open_with_fallback(path)?;
+        // DDB_ENGINE=1：本地文件改走 ddb-rs 的解码内核（CUE 分轨、ape、mp3 gapless 的宿主修正），
+        // 输出仍然是 rodio 的 Sink，EQ 与频谱链一路不动。
+        if std::env::var_os("DDB_ENGINE").is_some() {
+            let opened = match range {
+                Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
+                None => auddb::DdbSource::open(path),
+            };
+            match opened {
+                Ok(mut src) => {
+                    if let Some(secs) = seek {
+                        src.seek_to(secs)?;
+                    }
+                    let sample_rate = src.sample_rate();
+                    let length = src.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                    let eq_source = EqSource::new(src, self.eq.clone());
+                    let tapped = TapSource::new(eq_source, self.spectrum.clone());
+                    let sink = Sink::try_new(handle)?;
+                    sink.append(tapped);
+                    sink.set_volume(self.volume);
+                    sink.play();
+                    self.ddb_path = Some(path.to_path_buf());
+                    self.ddb_range = range;
+                    return Ok((
+                        sink,
+                        StreamInfo {
+                            sample_rate,
+                            length,
+                            format: format!("{} · ddb", path_format(path)),
+                        },
+                    ));
+                }
+                Err(err) => {
+                    log::warn!("ddb 打不开 {}（{err}），回退 symphonia/ffmpeg", path.display());
+                }
+            }
+        }
+        let (decoder, _played, used_ffmpeg) = match range {
+            Some((start, end)) => match SymSource::open_range(path, start, end) {
+                Ok(src) => (src, path.to_path_buf(), false),
+                Err(err) => {
+                    // ffmpeg 兜底没有区间能力：宁可整文件放，也不要整轨消失
+                    log::warn!("区间解码失败（{err}），改为整文件播放：{}", path.display());
+                    open_with_fallback(path)?
+                }
+            },
+            None => open_with_fallback(path)?,
+        };
         let sample_rate = decoder.sample_rate();
         let length = decoder
             .total_duration()
@@ -1612,11 +1851,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = make_wav(&dir, "tone.wav", 1);
         let spectrum = Arc::new(Mutex::new(SpectrumBuffer::default()));
-        let mut player = NullPlayer::start(path, spectrum).expect("null player");
+        let mut player = NullPlayer::start(path, None, spectrum).expect("null player");
         std::thread::sleep(Duration::from_millis(300));
         let pos = player.position();
         assert!(pos > 0.05, "position should advance, got {pos}");
         assert!(!player.finished());
+        player.stop();
+    }
+
+    #[test]
+    fn null_player_honours_range_and_finishes_at_end() {
+        // 2 秒素材里取 [0.2, 0.6)：位置从 0 附近起，0.6 秒之内必须放完，
+        // 而且不能放到 2 秒（否则说明区间没生效，整文件被当一轨）。
+        let dir = std::env::temp_dir().join("audacious-null-range");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = make_wav(&dir, "range.wav", 2);
+        let spectrum = Arc::new(Mutex::new(SpectrumBuffer::default()));
+        let mut player = NullPlayer::start(path, Some((0.2, Some(0.6))), spectrum).expect("null player");
+        std::thread::sleep(Duration::from_millis(200));
+        let pos = player.position();
+        assert!(pos < 0.5, "0.2 秒内不该超过区间长度 0.4，实际 {pos}");
+        assert!(pos > 0.05, "位置应该在动，实际 {pos}");
         player.stop();
     }
 }
