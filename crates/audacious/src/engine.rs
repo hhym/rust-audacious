@@ -862,6 +862,12 @@ impl Engine {
 
     /// 电台直播流：拉流解码后直接接到输出设备，边下边放。
     fn start_stream(&mut self, index: usize, entry: &audcore::Entry) {
+        self.start_stream_inner(index, entry, false);
+    }
+
+    /// `retry = true` 时是断流重连：开不起来就保持「重连中」，等下一轮退避再试，
+    /// 不把播放状态打成 error（服务端歇十几秒很常见，不该让用户手动点一下）。
+    fn start_stream_inner(&mut self, index: usize, entry: &audcore::Entry, retry: bool) {
         if let Some(old) = self.sink.take() {
             old.stop();
         }
@@ -895,7 +901,20 @@ impl Engine {
                     st.message = format!("正在收听 {}", entry.display_title());
                 }
             }
-            Err(err) => self.fail(&entry.title, &format!("电台打不开：{err}")),
+            Err(err) => {
+                if retry {
+                    log::warn!("电台重连失败：{err}");
+                    self.stream_playing = true;
+                    self.stream_mark = 0.0;
+                    self.stream_mark_at = std::time::Instant::now();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.status = Status::Playing;
+                        st.message = "电台断流，正在重连…".into();
+                    }
+                } else {
+                    self.fail(&entry.title, &format!("电台打不开：{err}"));
+                }
+            }
         }
     }
 
@@ -912,7 +931,7 @@ impl Engine {
         self.stream_mark = 0.0;
         self.stream_mark_at = std::time::Instant::now();
         self.stream_wait_secs = (self.stream_wait_secs * 2).min(60);
-        self.start_stream(index, &entry);
+        self.start_stream_inner(index, &entry, true);
     }
 
     fn try_stream_start(&mut self, url: &str) -> anyhow::Result<(Sink, u32)> {

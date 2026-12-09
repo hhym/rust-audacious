@@ -163,7 +163,7 @@ pub fn open(url: &str) -> anyhow::Result<StreamSource> {
                     break;
                 }
             };
-            if started.elapsed().as_millis() > 800 {
+            if started.elapsed().as_millis() > 5_000 {
                 log::warn!("电台流取包卡了 {}ms", started.elapsed().as_millis());
             }
             let audio = match decoder.decode(&packet) {
