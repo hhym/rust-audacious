@@ -149,6 +149,10 @@ pub struct App {
     plugins: Vec<audcore::plugin::PluginInfo>,
     /// 在线插件（MusicFree 标准）
     media_plugins: Vec<audplugins::OnlinePlugin>,
+    /// 本地音乐伪源：把本地文件聚成一个音源，固定排在第一位
+    local: audplugins::LocalSource,
+    /// (播放列表条数, 喜欢条数)：变了就重收一遍本地曲目
+    local_sig: (usize, usize),
     /// 给引擎用的插件注册表：播放前重新解析在线地址时按名字查找
     plugin_registry: std::sync::Arc<std::sync::Mutex<Vec<audplugins::OnlinePlugin>>>,
     /// 队列快照的上次落盘时间与内容指纹
@@ -342,6 +346,8 @@ impl App {
             theme_button_rect: None,
             plugins: Vec::new(),
             media_plugins: Vec::new(),
+            local: audplugins::LocalSource::new(),
+            local_sig: (0, 0),
             plugin_registry: registry.clone(),
             persist_at: Instant::now(),
             persist_sig: 0,
@@ -415,6 +421,7 @@ impl App {
             cover_accent_rgb: None,
         };
         app.plugins = app.collect_plugins();
+        app.install_local_source();
         app.reload_media_plugins();
 
         // 调试用：AUDACIOUS_DEBUG_WINDOWS=eq,settings,plugins,browser,about
@@ -2617,6 +2624,136 @@ impl App {
     // ---------------------------------------------------------- 在线插件
 
     /// 重新扫描插件目录：放到后台线程，避免插件卡死时界面「无响应」。
+    // ---------------------------------------------------------- 本地音乐伪源
+
+    /// 重新收一遍本地曲目：播放列表里的本地文件 + 「喜欢」里的本地文件，按路径去重。
+    /// 只搬已有的 `Entry` / `LikedItem` 字段，不回读标签，所以可以频繁调用。
+    fn refresh_local_source(&mut self) {
+        let mut tracks: Vec<audplugins::LocalTrack> = Vec::new();
+        let mut seen: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        if let Ok(pl) = self.shared.playlist.lock() {
+            for i in 0..pl.len() {
+                let Some(entry) = pl.get(i) else { continue };
+                // 在线曲目（带 plugin）不进本地源；URL 形式的条目也跳过
+                if entry.plugin.is_some() {
+                    continue;
+                }
+                let text = entry.path.to_string_lossy();
+                if text.starts_with("http://") || text.starts_with("https://") {
+                    continue;
+                }
+                if !seen.insert(entry.path.clone()) {
+                    continue;
+                }
+                tracks.push(audplugins::LocalTrack {
+                    path: entry.path.clone(),
+                    title: entry.title.clone(),
+                    artist: entry.artist.clone(),
+                    album: entry.album.clone(),
+                    length: entry.length,
+                    format: entry.format.clone(),
+                });
+            }
+        }
+        for item in self.liked.items() {
+            let Some(path) = &item.path else { continue };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            tracks.push(audplugins::LocalTrack {
+                path: path.clone(),
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                album: item.album.clone(),
+                length: if item.duration > 0.0 {
+                    Some(item.duration)
+                } else {
+                    None
+                },
+                format: path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_uppercase())
+                    .unwrap_or_default(),
+            });
+        }
+        self.local.set_tracks(tracks);
+    }
+
+    /// 把「本地音乐」钉在音源列表第一位，并刷一遍内容；原来的选中项按路径找回。
+    fn install_local_source(&mut self) {
+        let keep = self
+            .media_plugins
+            .get(self.search_plugin)
+            .map(|p| p.path().to_path_buf());
+        self.refresh_local_source();
+        self.media_plugins.retain(|p| !p.is_local());
+        self.media_plugins
+            .insert(0, audplugins::OnlinePlugin::Local(self.local.clone()));
+        self.search_plugin = keep
+            .and_then(|path| self.media_plugins.iter().position(|p| p.path() == path))
+            .unwrap_or(0);
+        self.local_sig = (
+            self.shared.playlist.lock().map(|p| p.len()).unwrap_or(0),
+            self.liked.items().len(),
+        );
+        self.sync_plugin_registry();
+    }
+
+    /// 本地条目直接按文件进播放列表：不经过「在线解析 → 下载缓存」那条路。
+    fn add_local_item(&mut self, item: &serde_json::Value, play_now: bool) {
+        let raw = item["path"].as_str().unwrap_or_default();
+        if raw.is_empty() {
+            self.toast("本地条目缺少文件路径");
+            return;
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_file() {
+            self.toast(format!("本地文件不存在：{}", path.display()));
+            return;
+        }
+        let format = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default();
+        let entry = audcore::Entry {
+            path,
+            title: item["title"].as_str().unwrap_or_default().to_string(),
+            artist: item["artist"].as_str().unwrap_or_default().to_string(),
+            album: item["album"].as_str().unwrap_or_default().to_string(),
+            length: item["duration"].as_f64(),
+            format,
+            plugin: None,
+            item: None,
+        };
+        let title = entry.display_title();
+        let index = match self.shared.playlist.lock() {
+            Ok(mut pl) => Some(pl.add(entry)),
+            Err(_) => None,
+        };
+        let Some(index) = index else {
+            self.toast("播放列表忙，这一条先跳过");
+            return;
+        };
+        self.shared.send(Cmd::Refresh);
+        if !play_now {
+            if let Some((done, total)) = self.batch_add {
+                self.batch_add = Some((done.saturating_add(1), total));
+            }
+        }
+        if play_now {
+            // 本地曲目：歌词走同名 .lrc / 内嵌标签，别让它去问插件
+            self.current_online = None;
+            self.lyric_key.clear();
+            self.lyric_state = LyricState::Idle;
+            self.lyric_rx = None;
+            self.shared.send(Cmd::PlayIndex(index));
+            self.toast(format!("正在播放 {title}"));
+        } else {
+            self.toast(format!("已加入列表：{title}"));
+        }
+    }
+
     /// 把插件列表同步给引擎要用的注册表（克隆很便宜，插件内部是 Arc）。
     fn sync_plugin_registry(&self) {
         if let Ok(mut reg) = self.plugin_registry.lock() {
@@ -2735,18 +2872,40 @@ impl App {
     }
 
     fn poll_media_channels(&mut self, ctx: &egui::Context) {
+        // 播放列表或「喜欢」条数变了就重收一遍本地源；只比条数，比每帧重建便宜得多
+        let sig = (
+            self.shared.playlist.lock().map(|p| p.len()).unwrap_or(0),
+            self.liked.items().len(),
+        );
+        if sig != self.local_sig {
+            self.local_sig = sig;
+            self.refresh_local_source();
+        }
         self.poll_radio();
         if let Some(rx) = &self.scan_rx {
             match rx.try_recv() {
                 Ok(plugins) => {
-                    let count = plugins.len();
+                    // 扫描前如果停在「本地音乐」，扫完还得停在它（第一位），别被顶到某个插件上
+                    let was_local = self
+                        .media_plugins
+                        .first()
+                        .map(|p| p.is_local())
+                        .unwrap_or(false)
+                        && self.search_plugin == 0;
                     self.media_plugins = plugins;
-                    if self.search_plugin >= self.media_plugins.len() {
+                    self.install_local_source();
+                    if was_local {
                         self.search_plugin = 0;
                     }
-                    self.sync_plugin_registry();
                     self.scan_rx = None;
-                    self.toast(format!("已加载 {count} 个在线插件"));
+                    let local = self.local.len();
+                    let count = self.media_plugins.len().saturating_sub(1);
+                    let msg = if local > 0 {
+                        format!("已加载 {count} 个在线插件，本地音乐 {local} 首")
+                    } else {
+                        format!("已加载 {count} 个在线插件")
+                    };
+                    self.toast(msg);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -3008,6 +3167,11 @@ impl App {
             log::warn!("没有插件可解析");
             return;
         };
+        if plugin.is_local() {
+            // 本地源：文件路径就是「播放地址」，直接入列，不开线程也不走缓存
+            self.add_local_item(item, play_now);
+            return;
+        }
         if !plugin.supports("getMediaSource") {
             self.toast("该插件不支持取播放地址");
             return;
@@ -3375,7 +3539,8 @@ impl App {
                     {
                         let plugins = self.media_plugins.clone();
                         for pl in &plugins {
-                            if pl.error().is_none() && !self.plugin_disabled(pl) {
+                            // 本地源没有网络接口，检测它没有意义
+                            if pl.error().is_none() && !self.plugin_disabled(pl) && !pl.is_local() {
                                 self.start_plugin_check(pl.name(), pl.clone());
                             }
                         }
@@ -3419,6 +3584,48 @@ impl App {
                 } else {
                     let plugins = self.media_plugins.clone();
                     for pl in &plugins {
+                        if pl.is_local() {
+                            // 内置伪源：没有插件目录、不能卸载、也没有网络可测
+                            ui.horizontal(|ui| {
+                                ui.label("●");
+                                ui.label(RichText::new(pl.name()).color(p.text));
+                                ui.label(
+                                    RichText::new(self.t("内置 · 固定第一位", "built-in · always first"))
+                                        .small()
+                                        .color(p.accent),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} 首", self.local.len()))
+                                        .small()
+                                        .color(p.dim),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(10.0);
+                                        if ui
+                                            .small_button(self.t("刷新", "Refresh"))
+                                            .on_hover_text(self.t(
+                                                "把播放列表和「喜欢」里的本地文件重收一遍",
+                                                "Re-collect local files from the playlist and liked list",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.install_local_source();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                RichText::new(self.t(
+                                    "播放列表与「喜欢」里的本地文件都归到这里：能搜、能按歌手/文件夹翻，取流直接用文件本身。",
+                                    "Local files from the playlist and liked list live here: searchable, browsable by artist/folder, played straight from disk.",
+                                ))
+                                .small()
+                                .color(p.dim),
+                            );
+                            continue;
+                        }
                         ui.horizontal(|ui| {
                             ui.label("●");
                             ui.label(

@@ -14,7 +14,9 @@ use std::time::Duration;
 
 mod cache;
 pub mod checks;
+pub mod local;
 mod mygo;
+pub use local::{LocalSource, LocalTrack, LOCAL_NAME};
 pub use mygo::{discover_mygo, MygoManifest, MygoPlugin, SettingDef};
 use std::sync::{Mutex, OnceLock};
 
@@ -1571,6 +1573,8 @@ pub enum OnlinePlugin {
     MusicFree(Plugin),
     /// MyGo：一个目录 + `plugin.json`
     Mygo(MygoPlugin),
+    /// 本地音乐：宿主内置的伪源，把本地文件聚成一个音源，固定排第一位
+    Local(LocalSource),
 }
 
 impl OnlinePlugin {
@@ -1579,13 +1583,20 @@ impl OnlinePlugin {
         match self {
             OnlinePlugin::MusicFree(p) => format!("{} · MusicFree", p.info.platform),
             OnlinePlugin::Mygo(p) => p.display_name(),
+            OnlinePlugin::Local(_) => LOCAL_NAME.to_string(),
         }
+    }
+
+    /// 本地音乐伪源（内置，不可卸载）
+    pub fn is_local(&self) -> bool {
+        matches!(self, OnlinePlugin::Local(_))
     }
 
     pub fn version(&self) -> &str {
         match self {
             OnlinePlugin::MusicFree(p) => &p.info.version,
             OnlinePlugin::Mygo(p) => &p.info.version,
+            OnlinePlugin::Local(_) => "",
         }
     }
 
@@ -1593,6 +1604,7 @@ impl OnlinePlugin {
         match self {
             OnlinePlugin::MusicFree(p) => p.info.error.as_deref(),
             OnlinePlugin::Mygo(p) => p.info.error.as_deref(),
+            OnlinePlugin::Local(_) => None,
         }
     }
 
@@ -1606,6 +1618,10 @@ impl OnlinePlugin {
                 "getLyric" => p.info.supports("lyrics"),
                 other => p.info.supports(other),
             },
+            OnlinePlugin::Local(_) => matches!(
+                method,
+                "search" | "getMediaSource" | "getLyric" | "lyrics" | "home"
+            ),
         }
     }
 
@@ -1617,6 +1633,7 @@ impl OnlinePlugin {
                 Ok(out["data"].as_array().cloned().unwrap_or_default())
             }
             OnlinePlugin::Mygo(p) => p.search_tracks(query, ((page.max(1) - 1) as u64) * 20),
+            OnlinePlugin::Local(p) => Ok(p.search(query, ((page.max(1) - 1) as u64) * local::PAGE as u64)),
         }
     }
 
@@ -1678,6 +1695,10 @@ impl OnlinePlugin {
                 }
                 Ok(MediaSource { url, headers })
             }
+            OnlinePlugin::Local(p) => Ok(MediaSource {
+                url: p.media(item)?,
+                headers: Vec::new(),
+            }),
         }
     }
 
@@ -1686,6 +1707,7 @@ impl OnlinePlugin {
         match self {
             OnlinePlugin::MusicFree(p) => p.lyric(item),
             OnlinePlugin::Mygo(p) => p.lyrics(item),
+            OnlinePlugin::Local(p) => p.lyric(item),
         }
     }
 
@@ -1694,6 +1716,7 @@ impl OnlinePlugin {
         match self {
             OnlinePlugin::Mygo(plugin) => plugin.info.supports("home"),
             OnlinePlugin::MusicFree(plugin) => plugin.info.supports("getTopLists"),
+            OnlinePlugin::Local(_) => true,
         }
     }
 
@@ -1714,6 +1737,7 @@ impl OnlinePlugin {
                 let value = plugin.call("getTopLists", &[])?;
                 Ok(musicfree_home_page(&value))
             }
+            OnlinePlugin::Local(plugin) => Ok(plugin.home()),
         }
     }
 
@@ -1740,6 +1764,7 @@ impl OnlinePlugin {
             OnlinePlugin::MusicFree(_) => {
                 anyhow::bail!("MusicFree 插件没有可以点开的推荐页");
             }
+            OnlinePlugin::Local(plugin) => plugin.query(query),
         }
     }
 
@@ -1747,6 +1772,7 @@ impl OnlinePlugin {
         match self {
             OnlinePlugin::MusicFree(p) => &p.info.path,
             OnlinePlugin::Mygo(p) => &p.info.path,
+            OnlinePlugin::Local(p) => p.path(),
         }
     }
 
