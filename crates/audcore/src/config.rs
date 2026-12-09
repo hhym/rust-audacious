@@ -123,6 +123,13 @@ pub struct Config {
     /// 启动时恢复上次的播放队列（含在线曲目的出处）
     #[serde(default = "default_restore_queue")]
     pub restore_queue: bool,
+    /// 插件检测结论放几天算旧（超过后行内变灰提示复检）
+    #[serde(default = "default_check_stale_days")]
+    pub check_stale_days: u32,
+}
+
+fn default_check_stale_days() -> u32 {
+    7
 }
 
 fn default_restore_queue() -> bool {
@@ -147,6 +154,7 @@ impl Default for Config {
             disabled_plugins: Vec::new(),
             window_size: None,
             restore_queue: true,
+            check_stale_days: default_check_stale_days(),
         }
     }
 }
@@ -182,6 +190,7 @@ impl Config {
 
     pub fn clamp(&mut self) {
         self.volume = self.volume.clamp(0.0, 1.0);
+        self.check_stale_days = self.check_stale_days.clamp(1, 365);
         while self.eq_gains.len() < crate::EQ_BANDS.len() {
             self.eq_gains.push(0.0);
         }

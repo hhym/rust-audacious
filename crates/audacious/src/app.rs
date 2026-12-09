@@ -2261,8 +2261,8 @@ impl App {
         egui::Window::new(self.t("设置", "Settings"))
             .open(&mut open)
             .default_width(400.0)
-            .default_height(520.0)
-            .max_height(760.0)
+            .default_height(fit_window_height(ctx, 520.0))
+            .max_height(fit_window_height(ctx, 760.0))
             .resizable(true)
             .show(ctx, |ui| {
                 self.scroll_style(ui, p);
@@ -2336,6 +2336,22 @@ impl App {
                     self.config.restore_queue = restore;
                     changed = true;
                 }
+                ui.horizontal(|ui| {
+                    ui.label(self.t("插件检测结论几天后算旧", "Plugin check results go stale after"));
+                    let mut days = self.config.check_stale_days;
+                    if ui
+                        .add(egui::DragValue::new(&mut days).range(1..=365).speed(0.2))
+                        .on_hover_text(self.t(
+                            "插件行里的「可用」超过这么多天会变灰，提示复检；失败结论不受影响。",
+                            "Row-level \"ok\" tags turn grey after this many days and suggest a re-test. Failures are unaffected.",
+                        ))
+                        .changed()
+                    {
+                        self.config.check_stale_days = days;
+                        changed = true;
+                    }
+                    ui.label(self.t("天", "days"));
+                });
 
                 ui.separator();
                 ui.label(RichText::new(self.t("外观", "Appearance")).strong().color(p.accent));
@@ -2475,8 +2491,8 @@ impl App {
         egui::Window::new(self.t("十段均衡器", "Equalizer"))
             .open(&mut open)
             .default_width(560.0)
-            .default_height(320.0)
-            .max_height(700.0)
+            .default_height(fit_window_height(ctx, 320.0))
+            .max_height(fit_window_height(ctx, 700.0))
             .resizable(true)
             .show(ctx, |ui| {
                 self.scroll_style(ui, p);
@@ -2958,7 +2974,7 @@ impl App {
             .open(&mut open)
             .default_width(700.0)
             .max_width(700.0)
-            .default_height(420.0)
+            .default_height(fit_window_height(ctx, 420.0))
             .show(ctx, |ui| {
                 if self.media_plugins.is_empty() {
                     ui.label(
@@ -3038,7 +3054,7 @@ impl App {
                 let items = self.search_results.clone();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height(300.0)
+                    .max_height(fit_window_height(ctx, 300.0))
                     .show(ui, |ui| {
                         egui::Grid::new("search-results")
                             .num_columns(5)
@@ -3085,8 +3101,8 @@ impl App {
         egui::Window::new(self.t("插件", "Plugins"))
             .open(&mut open)
             .default_width(560.0)
-            .default_height(720.0)
-            .max_height(820.0)
+            .default_height(fit_window_height(ctx, 720.0))
+            .max_height(fit_window_height(ctx, 820.0))
             .resizable(true)
             .show(ctx, |ui| {
                 // 后台下载安装的结果
@@ -3435,8 +3451,9 @@ impl App {
                             // 上一次检测的结论直接挂在行内，几十个插件一眼扫完
                             if !disabled {
                             if let Some(entry) = self.plugin_check_results.get(&pl.name()) {
+                                let stale_days = self.config.check_stale_days.max(1) as u64;
                                 let stale = audplugins::checks::now().saturating_sub(entry.at)
-                                    > 7 * 86_400;
+                                    > stale_days * 86_400;
                                 let age = audplugins::checks::humanize_age(entry.at);
                                 let (text, color) = if !entry.ok {
                                     (self.t("失败", "failed"), egui::Color32::from_rgb(200, 80, 80))
@@ -3454,7 +3471,11 @@ impl App {
                                     "{}\n检测于 {}{}",
                                     entry.detail,
                                     age,
-                                    if stale { "（超过 7 天，建议复检）" } else { "" }
+                                    if stale {
+                                        format!("（超过 {stale_days} 天，建议复检）")
+                                    } else {
+                                        String::new()
+                                    }
                                 ));
                                 if !entry.ok {
                                     let url = github_plugin_search_url(&pl.name());
@@ -3654,7 +3675,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.add_space(2.0);
                 egui::ScrollArea::vertical()
-                    .max_height(320.0)
+                    .max_height(fit_window_height(ctx, 320.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add(
@@ -3777,7 +3798,7 @@ impl App {
         egui::Window::new(title)
             .open(&mut open)
             .default_width(560.0)
-            .default_height(430.0)
+            .default_height(fit_window_height(ctx, 430.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button(up_label.clone()).clicked() {
@@ -3791,7 +3812,7 @@ impl App {
                 ui.label(RichText::new(hint.clone()).small().color(p.dim));
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height(fit_window_height(ctx, 300.0))
                     .show(ui, |ui| {
                         for (i, (path, is_dir)) in entries.iter().enumerate() {
                             let name = path
@@ -3886,7 +3907,7 @@ impl App {
         egui::Window::new(title)
             .open(&mut open)
             .default_width(560.0)
-            .default_height(420.0)
+            .default_height(fit_window_height(ctx, 420.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button(label_up).clicked() {
@@ -3901,7 +3922,7 @@ impl App {
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height(fit_window_height(ctx, 300.0))
                     .show(ui, |ui| {
                         let entries = browser.entries.clone();
                         for (i, (path, is_dir)) in entries.iter().enumerate() {
@@ -3970,6 +3991,13 @@ enum MenuAction {
 }
 
 /// 列宽：标题占一半弹性宽度，艺人/专辑各占四分之一，其余固定。
+/// 弹窗默认高度：设计值优先，屏幕矮就收窄，免得底部按钮被挤出屏幕。
+/// 屏幕高度按 egui 的可用矩形算（已扣掉任务栏/标题栏）。
+fn fit_window_height(ctx: &egui::Context, want: f32) -> f32 {
+    let screen = ctx.screen_rect().height();
+    want.min((screen - 120.0).max(260.0))
+}
+
 fn column_widths(total: f32) -> [f32; 6] {
     let fixed = 48.0 + 66.0 + 84.0 + 16.0;
     let flexible = (total - fixed).max(300.0);
