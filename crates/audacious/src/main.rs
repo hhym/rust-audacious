@@ -11,6 +11,7 @@ mod liked;
 mod login;
 mod media_keys;
 mod session;
+mod stream;
 mod theme;
 mod tray;
 

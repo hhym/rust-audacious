@@ -2339,3 +2339,170 @@ mod spawn_tests {
         }
     }
 }
+// -------------------------------------------------------------- 电台 / 直播
+
+/// 打开一个直播流，返回一直在读的响应体（不落缓存、不限总时长）。
+pub fn open_stream(url: &str) -> anyhow::Result<reqwest::blocking::Response> {
+    let headers = remembered_headers(url);
+    // 直播流不能设总超时，所以这里单开一个不带 timeout 的 client
+    static STREAM_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+        std::sync::OnceLock::new();
+    let client = STREAM_CLIENT.get_or_init(|| {
+        // 不少电台只认 HTTP/1.1，走 h2 会直接 503
+        reqwest::blocking::Client::builder()
+            .http1_only()
+            .user_agent("Mozilla/5.0 audacious-rs")
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    });
+    // 电台 CDN 偶尔会挑到挂掉的节点，要么回 503、要么连上后不发数据，
+    // 所以每次请求都放进线程里配一个 12 秒的看门狗，超时就算这次失败。
+    let mut last: Option<String> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = url.to_string();
+        let headers = headers.clone();
+        let client = client.clone();
+        std::thread::spawn(move || {
+            let mut request = client.get(url);
+            for (key, value) in &headers {
+                request = request.header(key.as_str(), value.as_str());
+            }
+            let _ = tx.send(request.send());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(12)) {
+            Ok(Ok(resp)) => {
+                if resp.status().is_success() {
+                    return Ok(resp);
+                }
+                last = Some(format!("HTTP {}", resp.status()));
+            }
+            Ok(Err(err)) => last = Some(err.to_string()),
+            Err(_) => last = Some("连接超时".into()),
+        }
+    }
+    anyhow::bail!("直播流打开失败：{}", last.unwrap_or_default())
+}
+
+/// 一个电台条目（来自 radio-browser 的公开目录）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RadioStation {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub url_resolved: String,
+    #[serde(default)]
+    pub tags: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub bitrate: u32,
+}
+
+impl RadioStation {
+    /// 实际可播的地址：优先用解析过的直链。
+    pub fn play_url(&self) -> &str {
+        if self.url_resolved.is_empty() {
+            &self.url
+        } else {
+            &self.url_resolved
+        }
+    }
+}
+
+const RADIO_HOSTS: &[&str] = &[
+    "https://de1.api.radio-browser.info",
+    "https://de2.api.radio-browser.info",
+    "https://nl1.api.radio-browser.info",
+];
+
+/// 电台目录搜索：空关键词给「中文区热门台」，有关键词按台名搜。
+pub fn radio_search(query: &str) -> anyhow::Result<Vec<RadioStation>> {
+    let query = query.trim().to_string();
+    let mut last_err: Option<anyhow::Error> = None;
+    // 目录站会限流（429）和偶发挂节点，整轮失败就歇一下再来一轮
+    for round in 0..2 {
+        if round > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+        }
+        for host in RADIO_HOSTS {
+            let base = format!("{host}/json/stations/search");
+            let url = match reqwest::Url::parse(&base) {
+                Ok(url) => url,
+                Err(err) => {
+                    last_err = Some(err.into());
+                    continue;
+                }
+            };
+            let mut url = url;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("hidebroken", "true");
+                pairs.append_pair("order", "clickcount");
+                pairs.append_pair("reverse", "true");
+                pairs.append_pair("limit", "80");
+                if query.is_empty() {
+                    pairs.append_pair("countrycode", "CN");
+                } else {
+                    pairs.append_pair("name", &query);
+                }
+            }
+            match client().get(url).send() {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        last_err = Some(anyhow::anyhow!("电台目录 HTTP {}", resp.status()));
+                        continue;
+                    }
+                    let parsed = resp.text().map_err(anyhow::Error::from).and_then(|text| {
+                        serde_json::from_str::<Vec<RadioStation>>(&text).map_err(anyhow::Error::from)
+                    });
+                    match parsed {
+                        Ok(mut stations) => {
+                            // HLS（.m3u8）和播放列表文件这里解不了，先过滤掉
+                            stations.retain(|s| {
+                                let url = s.play_url().to_ascii_lowercase();
+                                !s.name.trim().is_empty()
+                                    && !url.is_empty()
+                                    && !url.ends_with(".m3u8")
+                                    && !url.contains(".m3u8?")
+                                    && !url.ends_with(".m3u")
+                                    && !url.ends_with(".pls")
+                            });
+                            return Ok(stations);
+                        }
+                        Err(err) => last_err = Some(err.into()),
+                    }
+                }
+                Err(err) => last_err = Some(err.into()),
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("电台目录不可用")))
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+
+    #[test]
+    fn radio_station_prefers_resolved_url() {
+        let station = RadioStation {
+            name: "测试台".into(),
+            url: "http://a.example/x".into(),
+            url_resolved: "http://b.example/y".into(),
+            ..Default::default()
+        };
+        assert_eq!(station.play_url(), "http://b.example/y");
+        let fallback = RadioStation {
+            name: "备".into(),
+            url: "http://a.example/x".into(),
+            ..Default::default()
+        };
+        assert_eq!(fallback.play_url(), "http://a.example/x");
+    }
+}

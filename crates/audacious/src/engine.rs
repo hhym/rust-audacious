@@ -521,6 +521,8 @@ struct Engine {
     device_failed: bool,
     sink: Option<Sink>,
     null: Option<NullPlayer>,
+    /// 当前放的是电台流：没有时长、不能 seek
+    stream_playing: bool,
 }
 
 impl Engine {
@@ -543,6 +545,7 @@ impl Engine {
             volume,
             output: None,
             device_failed: false,
+            stream_playing: false,
             sink: None,
             null: None,
         }
@@ -703,6 +706,7 @@ impl Engine {
         }
         self.sink = None;
         self.null = None;
+        self.stream_playing = false;
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Stopped;
             st.position = st.length;
@@ -711,6 +715,10 @@ impl Engine {
     }
 
     fn seek(&mut self, pos: f64) {
+        // 电台流没有时间轴，忽略跳转请求
+        if self.stream_playing {
+            return;
+        }
         let length = self.state.lock().map(|s| s.length).unwrap_or(0.0);
         let target = pos.clamp(0.0, if length > 0.0 { length } else { pos.max(0.0) });
         if let Some(sink) = &self.sink {
@@ -757,6 +765,13 @@ impl Engine {
             pl.get(index).cloned()
         };
         let Some(entry) = entry else { return };
+
+        // 电台是无限长的流，走「边下边放」，不能整首下载到缓存
+        if entry.plugin.as_deref() == Some(crate::stream::RADIO_PLUGIN) {
+            self.start_stream(index, &entry);
+            return;
+        }
+        self.stream_playing = false;
 
         // 在线曲目：先用插件换一个新地址（CDN 地址几个小时就过期），
         // 换不到就沿用条目里存的旧地址，至少还有机会播。
@@ -835,6 +850,71 @@ impl Engine {
             st.sample_rate = sample_rate;
             st.message = message;
         }
+    }
+
+    /// 电台直播流：拉流解码后直接接到输出设备，边下边放。
+    fn start_stream(&mut self, index: usize, entry: &audcore::Entry) {
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+        if let Some(old) = self.null.as_mut() {
+            old.stop();
+        }
+        self.null = None;
+        if let Ok(mut buf) = self.spectrum.lock() {
+            buf.clear();
+        }
+        if let Ok(mut pl) = self.playlist.lock() {
+            pl.mark_playing(index);
+        }
+
+        let url = entry.path.to_string_lossy().to_string();
+        match self.try_stream_start(&url) {
+            Ok((sink, sample_rate)) => {
+                self.sink = Some(sink);
+                self.stream_playing = true;
+                log::info!("电台开播 #{} {}", index, entry.display_title());
+                if let Ok(mut st) = self.state.lock() {
+                    st.status = Status::Playing;
+                    st.current = Some(index);
+                    st.position = 0.0;
+                    st.length = 0.0;
+                    st.title = entry.display_title();
+                    st.artist = entry.display_artist();
+                    st.album = entry.display_album();
+                    st.format = "电台流".to_string();
+                    st.sample_rate = sample_rate;
+                    st.message = format!("正在收听 {}", entry.display_title());
+                }
+            }
+            Err(err) => self.fail(&entry.title, &format!("电台打不开：{err}")),
+        }
+    }
+
+    fn try_stream_start(&mut self, url: &str) -> anyhow::Result<(Sink, u32)> {
+        if self.output.is_none() && !self.device_failed {
+            match OutputStream::try_default() {
+                Ok((stream, handle)) => self.output = Some((stream, handle)),
+                Err(err) => {
+                    self.device_failed = true;
+                    return Err(err.into());
+                }
+            }
+        }
+        let Some((_, handle)) = &self.output else {
+            anyhow::bail!("没有音频输出设备");
+        };
+
+        let source = crate::stream::open(url)?;
+        let sample_rate = source.sample_rate();
+        let eq_source = EqSource::new(source, self.eq.clone());
+        let tapped = TapSource::new(eq_source, self.spectrum.clone());
+
+        let sink = Sink::try_new(handle)?;
+        sink.append(tapped);
+        sink.set_volume(self.volume);
+        sink.play();
+        Ok((sink, sample_rate))
     }
 
     fn try_device_start(&mut self, path: &Path) -> anyhow::Result<(Sink, StreamInfo)> {

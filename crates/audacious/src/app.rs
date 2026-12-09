@@ -188,6 +188,11 @@ pub struct App {
     install_rx: Option<Receiver<Result<audplugins::install::InstalledPlugin, String>>>,
     /// MyGo 插件设置项的编辑缓冲：`插件id/key` → 当前文本
     mygo_setting_inputs: std::collections::HashMap<String, String>,
+    radio_query: String,
+    radio_list: Vec<audplugins::RadioStation>,
+    radio_status: SearchStatus,
+    radio_rx: Option<Receiver<Result<Vec<audplugins::RadioStation>, String>>>,
+    radio_loaded: bool,
     search_query: String,
     search_results: Vec<serde_json::Value>,
     search_status: SearchStatus,
@@ -284,6 +289,7 @@ enum LyricState {
 enum MainTab {
     Home,
     Search,
+    Radio,
     Liked,
     Playlists,
     Songs,
@@ -357,6 +363,11 @@ impl App {
             plugin_install_msg: None,
             install_rx: None,
             mygo_setting_inputs: std::collections::HashMap::new(),
+            radio_query: String::new(),
+            radio_list: Vec::new(),
+            radio_status: SearchStatus::Idle,
+            radio_rx: None,
+            radio_loaded: false,
             search_query: String::new(),
             search_results: Vec::new(),
             search_status: SearchStatus::Idle,
@@ -1196,25 +1207,34 @@ impl App {
                     }
 
                     ui.add_space(12.0);
-                    let len = self.state.length;
-                    let mut pos = self.state.position.min(len.max(0.0));
-                    let slider_w = (ui.available_width() - 250.0).max(160.0);
-                    let resp = ui.add_sized(
-                        [slider_w, 18.0],
-                        egui::Slider::new(&mut pos, 0.0..=len.max(1.0)).show_value(false),
-                    );
-                    if resp.changed() {
-                        self.shared.send(Cmd::Seek(pos));
+                    if self.state.format == "电台流" {
+                        // 直播流没有长度也没有进度，别摆一根永远不动的滑块
+                        ui.label(
+                            RichText::new(self.t("● 直播中", "● Live"))
+                                .monospace()
+                                .color(p.accent),
+                        );
+                    } else {
+                        let len = self.state.length;
+                        let mut pos = self.state.position.min(len.max(0.0));
+                        let slider_w = (ui.available_width() - 250.0).max(160.0);
+                        let resp = ui.add_sized(
+                            [slider_w, 18.0],
+                            egui::Slider::new(&mut pos, 0.0..=len.max(1.0)).show_value(false),
+                        );
+                        if resp.changed() {
+                            self.shared.send(Cmd::Seek(pos));
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                theme::time_text(self.state.position),
+                                theme::time_text(len)
+                            ))
+                            .monospace()
+                            .color(p.dim),
+                        );
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            theme::time_text(self.state.position),
-                            theme::time_text(len)
-                        ))
-                        .monospace()
-                        .color(p.dim),
-                    );
 
                     ui.add_space(8.0);
                     let mut volume = self.config.volume;
@@ -1859,50 +1879,77 @@ impl App {
                     });
                 });
 
-                // 通栏进度条（自绘，保证细条也看得见）
-                let len = self.state.length.max(1.0);
-                let pos = self.state.position.clamp(0.0, len);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(theme::time_text(self.state.position))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.dim),
-                    );
-                    ui.add_space(6.0);
-                    let width = (ui.available_width() - 90.0).max(120.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(width, 10.0), Sense::click_and_drag());
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, CornerRadius::same(5), p.panel);
-                    let frac = (pos / len) as f32;
-                    let fill = egui::Rect::from_min_size(
-                        rect.min,
-                        vec2(rect.width() * frac, rect.height()),
-                    );
-                    painter.rect_filled(fill, CornerRadius::same(5), p.accent);
-                    if resp.hovered() {
-                        painter.circle_filled(
-                            egui::pos2(rect.left() + rect.width() * frac, rect.center().y),
-                            5.0,
-                            p.accent,
+                if self.state.format == "电台流" {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("● 直播")
+                                .monospace()
+                                .size(10.5)
+                                .color(p.accent),
                         );
-                    }
-                    if resp.clicked() || resp.dragged() {
-                        if let Some(p) = resp.interact_pointer_pos() {
-                            let frac = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                            self.shared.send(Cmd::Seek(frac as f64 * len));
+                        ui.add_space(6.0);
+                        let width = (ui.available_width() - 90.0).max(120.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, CornerRadius::same(5), p.panel);
+                        let live =
+                            egui::Rect::from_min_size(rect.min, vec2(rect.width(), rect.height()));
+                        painter.rect_filled(live, CornerRadius::same(5), p.accent_soft);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(self.t("电台", "Radio"))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.dim),
+                        );
+                    });
+                } else {
+                    // 通栏进度条（自绘，保证细条也看得见）
+                    let len = self.state.length.max(1.0);
+                    let pos = self.state.position.clamp(0.0, len);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(theme::time_text(self.state.position))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.dim),
+                        );
+                        ui.add_space(6.0);
+                        let width = (ui.available_width() - 90.0).max(120.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(width, 10.0), Sense::click_and_drag());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, CornerRadius::same(5), p.panel);
+                        let frac = (pos / len) as f32;
+                        let fill = egui::Rect::from_min_size(
+                            rect.min,
+                            vec2(rect.width() * frac, rect.height()),
+                        );
+                        painter.rect_filled(fill, CornerRadius::same(5), p.accent);
+                        if resp.hovered() {
+                            painter.circle_filled(
+                                egui::pos2(rect.left() + rect.width() * frac, rect.center().y),
+                                5.0,
+                                p.accent,
+                            );
                         }
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(theme::time_text(self.state.length))
-                            .monospace()
-                            .size(10.5)
-                            .color(p.dim),
-                    );
-                });
+                        if resp.clicked() || resp.dragged() {
+                            if let Some(p) = resp.interact_pointer_pos() {
+                                let frac = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                                self.shared.send(Cmd::Seek(frac as f64 * len));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(theme::time_text(self.state.length))
+                                .monospace()
+                                .size(10.5)
+                                .color(p.dim),
+                        );
+                    });
+                }
             });
     }
 
@@ -2688,6 +2735,7 @@ impl App {
     }
 
     fn poll_media_channels(&mut self, ctx: &egui::Context) {
+        self.poll_radio();
         if let Some(rx) = &self.scan_rx {
             match rx.try_recv() {
                 Ok(plugins) => {
@@ -4101,6 +4149,7 @@ impl App {
                 match self.tab {
                     MainTab::Home => self.home_tab(ui, p),
                     MainTab::Search => self.search_tab(ui, p),
+                    MainTab::Radio => self.radio_tab(ui, p),
                     MainTab::Songs => {
                         self.songs_toolbar(ui, p);
                         self.playlist_table(ui, p);
@@ -4268,6 +4317,7 @@ impl App {
                 ui.add_space(12.0);
                 self.sidebar_tab(ui, p, MainTab::Home, "home", self.t("首页", "Home"), None);
                 self.sidebar_tab(ui, p, MainTab::Search, "search", self.t("搜索", "Search"), None);
+                self.sidebar_tab(ui, p, MainTab::Radio, "radio", self.t("电台", "Radio"), None);
                 self.sidebar_tab(
                     ui,
                     p,
@@ -4447,6 +4497,8 @@ impl App {
         let icon_color = if selected { p.accent } else { p.dim };
         if icon == "folder" {
             paint_folder_icon(ui.painter(), icon_rect, icon_color);
+        } else if icon == "radio" {
+            paint_radio_icon(ui.painter(), icon_rect, icon_color);
         } else {
             tabler(ui.painter(), icon_rect, icon, icon_color);
         }
@@ -4718,6 +4770,13 @@ impl App {
             MainTab::Search => (
                 self.t("搜索结果", "Search results"),
                 self.t("输入关键词后回车搜索", "Type a keyword and press Enter"),
+            ),
+            MainTab::Radio => (
+                self.t("电台", "Radio"),
+                self.t(
+                    "边下边放的直播流，留空关键词看中文热门台",
+                    "Live streams, empty query shows popular Chinese stations",
+                ),
             ),
             MainTab::Liked => (
                 self.t("我喜欢", "Liked"),
@@ -6158,6 +6217,221 @@ impl App {
         }
     }
 
+    /// 电台目录：空关键词拿中文热门台，有关键词就按台名搜。
+    fn run_radio_search(&mut self) {
+        if self.radio_rx.is_some() {
+            return;
+        }
+        let query = self.radio_query.trim().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.radio_rx = Some(rx);
+        self.radio_status = SearchStatus::Busy;
+        std::thread::spawn(move || {
+            let result = audplugins::radio_search(&query).map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_radio(&mut self) {
+        if let Some(rx) = &self.radio_rx {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    let count = list.len();
+                    self.radio_list = list;
+                    self.radio_rx = None;
+                    self.radio_loaded = true;
+                    self.radio_status = if count == 0 {
+                        SearchStatus::Error("没有搜到电台，换个关键词试试".into())
+                    } else {
+                        SearchStatus::Idle
+                    };
+                }
+                Ok(Err(err)) => {
+                    self.radio_rx = None;
+                    self.radio_loaded = true;
+                    self.radio_status = SearchStatus::Error(format!("电台目录读取失败：{err}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.radio_rx = None;
+                    self.radio_status = SearchStatus::Error("电台目录线程异常结束".into());
+                }
+            }
+        }
+    }
+
+    /// 点台就播：电台用「无时长」条目进队列，引擎按直播流处理。
+    fn play_radio(&mut self, index: usize) {
+        let Some(station) = self.radio_list.get(index).cloned() else {
+            return;
+        };
+        let url = station.play_url().to_string();
+        if url.is_empty() {
+            self.toast("这个台没有可播地址");
+            return;
+        }
+        let artist = if station.tags.trim().is_empty() {
+            station.country.clone()
+        } else {
+            station
+                .tags
+                .split(',')
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        let path = PathBuf::from(&url);
+        let album = self.t("电台", "Radio").to_string();
+        let busy = self
+            .t("播放列表忙，稍后再试", "Playlist busy, try later")
+            .to_string();
+        let name = station.name.clone();
+        // 队列在 Shared 里，必须改那份，否则引擎收不到这个索引
+        let idx: Option<usize> = {
+            let locked = self.shared.playlist.lock();
+            match locked {
+                Ok(mut pl) => Some(match pl.entries.iter().position(|e| e.path == path) {
+                    Some(i) => i,
+                    None => pl.add(audcore::Entry {
+                        path,
+                        title: name.clone(),
+                        artist,
+                        album,
+                        length: None,
+                        format: "电台流".into(),
+                        plugin: Some(crate::stream::RADIO_PLUGIN.to_string()),
+                        item: None,
+                    }),
+                }),
+                Err(_) => None,
+            }
+        };
+        let Some(idx) = idx else {
+            self.toast(busy);
+            return;
+        };
+        self.current_online = None;
+        self.lyric_key.clear();
+        self.lyric_state = LyricState::Idle;
+        self.lyric_rx = None;
+        self.shared.send(Cmd::Refresh);
+        self.shared.send(Cmd::PlayIndex(idx));
+        self.toast(format!("正在收听 {name}"));
+    }
+
+    fn radio_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if !self.radio_loaded && self.radio_rx.is_none() {
+            self.run_radio_search();
+        }
+
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let width = (ui.available_width() - 190.0).max(180.0);
+            let hint = self.t(
+                "搜台名，留空看中文热门台",
+                "Station name, empty for popular CN",
+            );
+            let resp = ui.add_sized(
+                [width, 30.0],
+                egui::TextEdit::singleline(&mut self.radio_query).hint_text(hint),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            if ui
+                .add_enabled(
+                    self.radio_rx.is_none(),
+                    egui::Button::new(self.t("搜索", "Search")),
+                )
+                .clicked()
+            {
+                go = true;
+            }
+            if ui.button(self.t("刷新热门", "Popular")).clicked() {
+                self.radio_query.clear();
+                go = true;
+            }
+        });
+        if go {
+            self.run_radio_search();
+        }
+
+        ui.add_space(6.0);
+        match &self.radio_status {
+            SearchStatus::Busy => {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(self.t("正在读取电台目录…", "Loading stations…"))
+                            .small()
+                            .color(p.dim),
+                    );
+                });
+            }
+            SearchStatus::Error(err) => {
+                let err = err.clone();
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(err)
+                            .small()
+                            .color(egui::Color32::from_rgb(200, 80, 80)),
+                    );
+                });
+            }
+            SearchStatus::Idle => {}
+        }
+
+        let list = self.radio_list.clone();
+        let mut play: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, station) in list.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&station.name).size(13.5).color(p.text));
+                            let mut meta: Vec<String> = Vec::new();
+                            if !station.country.trim().is_empty() {
+                                meta.push(station.country.clone());
+                            }
+                            let tags = station
+                                .tags
+                                .split(',')
+                                .map(|t| t.trim())
+                                .filter(|t| !t.is_empty())
+                                .take(3)
+                                .collect::<Vec<_>>()
+                                .join(" / ");
+                            if !tags.is_empty() {
+                                meta.push(tags);
+                            }
+                            if station.bitrate > 0 {
+                                meta.push(format!("{} kbps", station.bitrate));
+                            }
+                            ui.label(RichText::new(meta.join(" · ")).small().color(p.dim));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(10.0);
+                            if ui.button(self.t("收听", "Listen")).clicked() {
+                                play = Some(i);
+                            }
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+
+        if let Some(i) = play {
+            self.play_radio(i);
+        }
+    }
+
     fn liked_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let items = self.liked.items().to_vec();
         let mut play: Option<usize> = None;
@@ -7189,6 +7463,28 @@ fn paint_folder_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) 
         egui::pos2(r.left(), r.bottom()),
     ];
     painter.add(egui::Shape::closed_line(points, stroke));
+}
+
+/// 电台图标：中间一个点，两边各两道弧（广播/信号的样子）。
+fn paint_radio_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    let center = rect.center();
+    painter.circle_filled(center, 1.9, color);
+    for ring in 1..=2 {
+        let radius = 3.4 * ring as f32 + 1.0;
+        for dir in [-1.0_f32, 1.0] {
+            // 用 8 段折线拼出半圆弧，比贝塞尔更省事
+            let mut pts = Vec::new();
+            for step in 0..=8 {
+                let angle = -0.75 + 1.5 * (step as f32 / 8.0);
+                pts.push(egui::pos2(
+                    center.x + dir * radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                ));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+    }
 }
 
 /// 在 rect 里画一个 Tabler 图标，按 color 上色（图标本身是白的）。
