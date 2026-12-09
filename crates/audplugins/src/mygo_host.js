@@ -28,6 +28,11 @@
           }.bind(this)
         );
       }
+    } else if (Array.isArray(init)) {
+      // 标准允许传 [[k, v], ...]，插件普遍这么用；早先只当普通对象处理，参数会变成 0=…
+      init.forEach(function (pair) {
+        if (pair && pair.length >= 2) this.__entries.push([String(pair[0]), String(pair[1])]);
+      }, this);
     } else if (init && typeof init === "object") {
       if (init instanceof UrlSearchParams) this.__entries = init.__entries.slice();
       else Object.keys(init).forEach(function (k) { this.__entries.push([k, String(init[k])]); }, this);

@@ -1210,6 +1210,74 @@
   global.AbortController = AbortController;
   global.AbortSignal = AbortSignal;
 
+
+
+  // TextEncoder / TextDecoder（UTF-8）：boa 没有内建，插件解二进制响应时要用
+  if (typeof global.TextEncoder === "undefined") {
+    global.TextEncoder = function TextEncoder() {};
+    global.TextEncoder.prototype.encoding = "utf-8";
+    global.TextEncoder.prototype.encode = function (str) {
+      var text = String(str == null ? "" : str);
+      var out = [];
+      for (var i = 0; i < text.length; i++) {
+        var code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+          var low = text.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+            i++;
+          }
+        }
+        if (code < 0x80) out.push(code);
+        else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 63));
+        else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+        else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));
+      }
+      return new Uint8Array(out);
+    };
+  }
+  if (typeof global.TextDecoder === "undefined") {
+    global.TextDecoder = function TextDecoder(label) {
+      this.encoding = String(label || "utf-8").toLowerCase();
+    };
+    global.TextDecoder.prototype.decode = function (input) {
+      if (input == null) return "";
+      var bytes = input instanceof Uint8Array ? input : new Uint8Array(input.byteLength ? input : 0);
+      if (!(input instanceof Uint8Array) && input.length != null) bytes = new Uint8Array(input);
+      var out = "";
+      var i = 0;
+      while (i < bytes.length) {
+        var b = bytes[i++];
+        var code;
+        if (b < 0x80) code = b;
+        else if (b >= 0xc0 && b < 0xe0) code = ((b & 31) << 6) | (bytes[i++] & 63);
+        else if (b >= 0xe0 && b < 0xf0) code = ((b & 15) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+        else if (b >= 0xf0) code = ((b & 7) << 18) | ((bytes[i++] & 63) << 12) | ((bytes[i++] & 63) << 6) | (bytes[i++] & 63);
+        else code = 0xfffd;
+        out += String.fromCodePoint(code);
+      }
+      return out;
+    };
+  }
+
+  // 老牌 JS 全局：不少插件还在用 escape/unescape 编解码
+  if (typeof global.escape === "undefined") {
+    global.escape = function escape(str) {
+      return String(str).replace(/[^A-Za-z0-9@*_+\-./]/g, function (ch) {
+        var code = ch.charCodeAt(0);
+        if (code < 256) return "%" + (code < 16 ? "0" : "") + code.toString(16).toUpperCase();
+        return "%u" + code.toString(16).toUpperCase().padStart(4, "0");
+      });
+    };
+  }
+  if (typeof global.unescape === "undefined") {
+    global.unescape = function unescape(str) {
+      return String(str)
+        .replace(/%u([0-9A-Fa-f]{4})/g, function (_, hex) { return String.fromCharCode(parseInt(hex, 16)); })
+        .replace(/%([0-9A-Fa-f]{2})/g, function (_, hex) { return String.fromCharCode(parseInt(hex, 16)); });
+    };
+  }
+
   // MyGo 宿主环境里也需要 CryptoJS（AES-ECB 等），这里顺便暴露成全局
   global.CryptoJS = CryptoJS;
 

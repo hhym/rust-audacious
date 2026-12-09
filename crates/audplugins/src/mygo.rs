@@ -252,7 +252,7 @@ impl MygoPlugin {
 
     /// 调用任意导出方法，参数是一个对象（和 mygo 的签名一致）。
     pub fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        self.call_with_budget(method, params, std::time::Duration::from_secs(8))
+        self.call_with_budget(method, params, std::time::Duration::from_secs(20))
     }
 
     /// 可以指定等待预算的调用：`signIn` 要等用户扫码，给的预算长一些。
