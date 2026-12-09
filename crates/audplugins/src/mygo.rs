@@ -508,7 +508,12 @@ fn mygo_context_parts_with_limit(
         "dir": dir.to_string_lossy(),
         "dataDir": data_dir.to_string_lossy(),
         "platform": platform,
-        "arch": std::env::consts::ARCH,
+        // 插件的辅助程序按 Go 的叫法拼文件名（read-index-windows-amd64.exe）
+        "arch": match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        },
         "language": language(),
         "network": manifest.permissions.network,
         "locale": locale,

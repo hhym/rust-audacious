@@ -1253,7 +1253,7 @@ fn http_request(config_json: &str) -> String {
             // 同时给一份 UTF-8 文本和一份 base64：插件用 text()/json() 走前者，
             // arrayBuffer() 走后者，二进制内容（图片、音频）才不会被当成文本截坏。
             let bytes = resp.bytes().unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes).to_string();
+            let text = decode_body(&bytes, headers.get("content-type").and_then(|v| v.as_str()));
             let b64_body = if bytes.len() <= 8 * 1024 * 1024 {
                 b64(bytes.to_vec())
             } else {
@@ -1269,6 +1269,43 @@ fn http_request(config_json: &str) -> String {
             .to_string()
         }
         Err(err) => serde_json::json!({ "error": err.to_string() }).to_string(),
+    }
+}
+
+/// 按 Content-Type 的 charset 解正文；没声明就 UTF-8，UTF-8 解不通再按 GBK 试。
+/// 国内不少老接口（QQ 歌词、部分站点列表）回的仍是 GBK，直接 from_utf8_lossy 会变成乱码。
+fn decode_body(bytes: &[u8], content_type: Option<&str>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let label = content_type
+        .and_then(|ct| {
+            ct.split(';').find_map(|part| {
+                let part = part.trim();
+                let lower = part.to_ascii_lowercase();
+                lower
+                    .starts_with("charset=")
+                    .then(|| part[8..].trim().trim_matches('"').to_string())
+            })
+        })
+        .unwrap_or_default();
+    if !label.is_empty() {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            let (text, _, _) = encoding.decode(bytes);
+            return text.into_owned();
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            // 不是合法 UTF-8：GBK 的汉字GBK 覆盖绝大多数国内站，解出来有中文才用它
+            let (text, _, had_errors) = encoding_rs::GBK.decode(bytes);
+            if !had_errors || text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)) {
+                text.into_owned()
+            } else {
+                String::from_utf8_lossy(bytes).to_string()
+            }
+        }
     }
 }
 

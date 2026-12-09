@@ -407,3 +407,37 @@ mod tests {
         assert_eq!(artists.cards[0]["id"], "周杰伦");
     }
 }
+/// 把本地曲目导出成 MyGo 规范里的「本地曲库索引」：
+/// `<config>/audacious-rs/local/index.json`。
+///
+/// 歌词插件（LRCLib Lyrics 这类）按 id 去这张表里查标题 / 艺人 / 时长，
+/// 所以本地歌想用插件找歌词，这张表必须先落地。id 直接用文件路径，
+/// 和宿主调用 `lyrics({ id })` 时传的值一致。
+pub fn write_index(tracks: &[LocalTrack]) -> std::io::Result<usize> {
+    let file = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(audcore::APP_NAME)
+        .join("local")
+        .join("index.json");
+    let rows: Vec<Value> = tracks
+        .iter()
+        .map(|track| {
+            let path = track.path.to_string_lossy().to_string();
+            json!({
+                "id": path,
+                "path": path,
+                "title": track.title,
+                "artist": track.artist,
+                "album": track.album,
+                "duration": track.length.unwrap_or(0.0),
+                "cover": "",
+            })
+        })
+        .collect();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+    std::fs::write(&file, text)?;
+    Ok(rows.len())
+}

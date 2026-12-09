@@ -266,7 +266,13 @@ pub struct App {
     /// 歌词加载结果对应的曲目 key
     lyric_key: String,
     lyric_state: LyricState,
-    lyric_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    lyric_rx: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
+    /// 本地曲目歌词预取：开播就在后台问一次插件，标签页打开时直接给结果
+    lyric_prefetch_rx: Option<std::sync::mpsc::Receiver<(String, Result<(String, String), String>)>>,
+    lyric_cached_key: String,
+    lyric_cache: std::collections::HashMap<String, (String, String)>,
+    /// 这句歌词是从哪来的：本地 .lrc / 内嵌标签 / 某个歌词插件
+    lyric_source: String,
     lyric_active: usize,
     /// 侧栏 / 关于页用的应用图标纹理
     logo_texture: Option<egui::TextureHandle>,
@@ -413,6 +419,10 @@ impl App {
             lyric_key: String::new(),
             lyric_state: LyricState::Idle,
             lyric_rx: None,
+            lyric_prefetch_rx: None,
+            lyric_cached_key: String::new(),
+            lyric_cache: std::collections::HashMap::new(),
+            lyric_source: String::new(),
             lyric_active: 0,
             logo_texture: None,
             album_art: std::collections::HashMap::new(),
@@ -2677,7 +2687,13 @@ impl App {
                     .unwrap_or_default(),
             });
         }
-        self.local.set_tracks(tracks);
+        self.local.set_tracks(tracks.clone());
+        // 歌词插件靠这张表按 id 查元信息，本地歌换一批就同步一次（写文件丢后台，不挡界面）
+        std::thread::spawn(move || {
+            if let Err(err) = audplugins::local::write_index(&tracks) {
+                log::warn!("写本地曲库索引失败：{err}");
+            }
+        });
     }
 
     /// 把「本地音乐」钉在音源列表第一位，并刷一遍内容；原来的选中项按路径找回。
@@ -2972,10 +2988,60 @@ impl App {
             }
         }
 
+        // 本地曲目开播即预取歌词：一是切到歌词页不用等，二是日志里能看见插件是不是真的答了
+        if let Some(rx) = &self.lyric_prefetch_rx {
+            match rx.try_recv() {
+                Ok((key, out)) => {
+                    self.lyric_prefetch_rx = None;
+                    match &out {
+                        Ok((text, source)) => {
+                            let head: String = text.chars().take(60).collect();
+                            log::info!(
+                                "歌词预取 {} 首（来自 {}），{} 字符，开头：{}",
+                                key,
+                                source,
+                                text.chars().count(),
+                                head.replace('\n', " / ")
+                            );
+                            self.lyric_cache.insert(key, out.clone().unwrap());
+                        }
+                        Err(err) => log::info!("歌词预取 {} 未取到：{}", key, err),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lyric_prefetch_rx = None;
+                }
+            }
+        }
+        if self.lyric_prefetch_rx.is_none() && self.current_online.is_none() {
+            if let Some(i) = self.state.current {
+                if let Some(entry) = self.playlist.entries.get(i) {
+                    if entry.plugin.is_none() {
+                        let key = entry.path.to_string_lossy().to_string();
+                        if self.lyric_cached_key != key && !self.lyric_cache.contains_key(&key) {
+                            let plugins = self.lyric_plugin();
+                            if !plugins.is_empty() {
+                                self.lyric_cached_key = key.clone();
+                                let entry = entry.clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.lyric_prefetch_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let out = Self::fetch_local_lyric(&entry, &plugins);
+                                    let _ = tx.send((key, out));
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(rx) = &self.lyric_rx {
             match rx.try_recv() {
-                Ok(Ok(raw)) => {
+                Ok(Ok((raw, source))) => {
                     self.lyric_rx = None;
+                    self.lyric_source = source;
                     self.lyric_state = if raw.trim().is_empty() {
                         LyricState::Error("插件没有返回歌词".into())
                     } else {
@@ -5102,6 +5168,32 @@ impl App {
 
         ui.add_space(6.0);
 
+        if !self.lyric_source.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        self.t("歌词来自", "Lyrics from"),
+                        self.lyric_source
+                    ))
+                    .size(11.0)
+                    .color(p.dim),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(self.t("重新取词", "Reload")).size(11.0).color(p.dim),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.lyric_key.clear();
+                }
+            });
+        }
+
         if self.state.current.is_none() {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
@@ -5138,6 +5230,17 @@ impl App {
                             .small()
                             .color(egui::Color32::from_rgb(190, 90, 90)),
                     );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(self.t("重试", "Retry")).size(11.0).color(p.dim),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.lyric_key.clear();
+                    }
                 });
             }
             LyricState::Plain(text) => {
@@ -5316,21 +5419,100 @@ impl App {
         }
     }
 
+    /// 挑一个能给本地歌找歌词的插件：先看名字里带 lrclib / 歌词 的，
+    /// 再看任何声明了歌词能力、没停用、加载也没报错的。
+    fn lyric_plugin(&self) -> Vec<audplugins::OnlinePlugin> {
+        let mut list: Vec<(u8, audplugins::OnlinePlugin)> = Vec::new();
+        for plugin in &self.media_plugins {
+            if plugin.is_local() || plugin.error().is_some() || self.plugin_disabled(plugin) {
+                continue;
+            }
+            if !(plugin.supports("getLyric") || plugin.supports("lyrics") || plugin.supports("lyric"))
+            {
+                continue;
+            }
+            let name = plugin.name().to_lowercase();
+            let rank = if name.contains("lrclib") {
+                0
+            } else if name.contains("歌词") || name.contains("lyric") {
+                1
+            } else {
+                2
+            };
+            list.push((rank, plugin.clone()));
+        }
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        // 只试前三个：一个本地曲目最多等三轮，别让一串站点插件把取词拖成几分钟
+        list.into_iter().take(3).map(|(_, plugin)| plugin).collect()
+    }
+
+    /// 本地曲目找歌词：先本地 .lrc / 标签，再按优先级逐个问歌词插件，第一个给出词的算数。
+    fn fetch_local_lyric(
+        entry: &audcore::Entry,
+        plugins: &[audplugins::OnlinePlugin],
+    ) -> Result<(String, String), String> {
+        if let Some(text) = audcore::tags::read_lyric(&entry.path) {
+            return Ok((text, "本地 .lrc / 标签".to_string()));
+        }
+        if plugins.is_empty() {
+            return Err(
+                "本地文件没有歌词，也没有可用的歌词插件：放一个同名 .lrc，或装一个歌词插件"
+                    .to_string(),
+            );
+        }
+        let item = serde_json::json!({
+            "id": entry.path.to_string_lossy(),
+            "path": entry.path.to_string_lossy(),
+            "title": entry.display_title(),
+            "artist": entry.display_artist(),
+            "album": entry.display_album(),
+            "duration": entry.length,
+            "source": "local",
+        });
+        let mut last = String::new();
+        for plugin in plugins {
+            let name = plugin.name();
+            let found = plugin
+                .lyric(&item)
+                .map_err(|e| e.to_string())
+                .and_then(|value| {
+                    extract_lyric_text(&value)
+                        .filter(|text| !text.trim().is_empty())
+                        .ok_or_else(|| "没有返回歌词".to_string())
+                });
+            match found {
+                Ok(text) => return Ok((text, name)),
+                Err(err) => last = format!("{name}：{err}"),
+            }
+        }
+        Err(format!("本地没有歌词，歌词插件也没查到（{last}）"))
+    }
+
     fn start_lyric_load(&mut self) {
+        self.lyric_source.clear();
         let Some((index, item)) = self.current_online.clone() else {
-            // 本地曲目：找同名 .lrc，其次内嵌歌词标签
+            // 本地曲目：先找同名 .lrc / 内嵌标签，没有就交给歌词插件
             let Some(i) = self.state.current else { return };
             let Some(entry) = self.playlist.entries.get(i).cloned() else {
                 return;
             };
+            let cache_key = entry.path.to_string_lossy().to_string();
+            if let Some((raw, source)) = self.lyric_cache.get(&cache_key).cloned() {
+                self.lyric_source = source;
+                let lines = parse_lrc(&raw);
+                self.lyric_state = if lines.is_empty() {
+                    LyricState::Plain(raw)
+                } else {
+                    LyricState::Lines(lines)
+                };
+                return;
+            }
             self.lyric_state = LyricState::Loading;
+            let plugins = self.lyric_plugin();
             let (tx, rx) = std::sync::mpsc::channel();
             self.lyric_rx = Some(rx);
             std::thread::spawn(move || {
-                let text = audcore::tags::read_lyric(&entry.path);
-                let _ = tx.send(text.ok_or_else(|| {
-                    "本地文件没有歌词：放一个同名 .lrc，或给音频写入歌词标签".to_string()
-                }));
+                let _ = tx.send(Self::fetch_local_lyric(&entry, &plugins));
             });
             return;
         };
@@ -5345,10 +5527,13 @@ impl App {
         self.lyric_state = LyricState::Loading;
         let (tx, rx) = std::sync::mpsc::channel();
         self.lyric_rx = Some(rx);
+        let name = plugin.name();
         std::thread::spawn(move || {
             let out = plugin.lyric(&item).map_err(|e| e.to_string());
-            let text = out.and_then(|v| extract_lyric_text(&v).ok_or_else(|| "插件没有返回歌词文本".to_string()));
-            let _ = tx.send(text);
+            let text = out.and_then(|v| {
+                extract_lyric_text(&v).ok_or_else(|| "插件没有返回歌词文本".to_string())
+            });
+            let _ = tx.send(text.map(|text| (text, name)));
         });
     }
 
