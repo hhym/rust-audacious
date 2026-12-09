@@ -69,7 +69,16 @@ impl Liked {
     pub fn load() -> Liked {
         let mut liked = Liked::default();
         if let Ok(text) = std::fs::read_to_string(Liked::path()) {
-            if let Ok(items) = serde_json::from_str::<Vec<LikedItem>>(&text) {
+            if let Ok(mut items) = serde_json::from_str::<Vec<LikedItem>>(&text) {
+                // 本地条目的标题可能存着 Latin-1 当 GBK 的老标签，顺手修一遍
+                for item in &mut items {
+                    if item.path.is_none() {
+                        continue;
+                    }
+                    item.title = audcore::tags::clean_text(&item.title);
+                    item.artist = audcore::tags::clean_text(&item.artist);
+                    item.album = audcore::tags::clean_text(&item.album);
+                }
                 liked.items = items;
             }
         }

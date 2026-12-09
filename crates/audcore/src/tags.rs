@@ -33,9 +33,9 @@ pub fn read(path: &Path) -> Metadata {
 
 
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-        meta.title = tag.title().map(|s| s.to_string()).unwrap_or_default();
-        meta.artist = tag.artist().map(|s| s.to_string()).unwrap_or_default();
-        meta.album = tag.album().map(|s| s.to_string()).unwrap_or_default();
+        meta.title = clean_text(tag.title().as_deref().unwrap_or(""));
+        meta.artist = clean_text(tag.artist().as_deref().unwrap_or(""));
+        meta.album = clean_text(tag.album().as_deref().unwrap_or(""));
     }
 
     let dur = tagged.properties().duration();
@@ -44,6 +44,52 @@ pub fn read(path: &Path) -> Metadata {
     }
 
     meta
+}
+
+/// 标签文本的收尾处理：去掉 ID3v1 用来补位的空格 / NUL，再修编码。
+pub fn clean_text(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\0', ' ']);
+    repair_legacy_encoding(trimmed.trim_start_matches('\0'))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+/// 还原「被当成 Latin-1 读的中文」。
+///
+/// 国内很多老 MP3 的 ID3v1 标签是按 GBK 写进去的，而 ID3v1 规范里这个字段是
+/// ISO-8859-1，lofty 照规范解，于是「董文华」变成 `¶­ÎÄ»ª`。这里做一次有把握的
+/// 反解：仅当原文里出现 0x80–0xFF 的 Latin-1 补充字符、且重新解出来的结果确实
+/// 含中文时才替换；法语 `Café` 这类真 Latin-1 文本会因为解不出中文而原样保留。
+pub fn repair_legacy_encoding(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    // 没有 Latin-1 补充区字符：要么纯 ASCII，要么本来就是正常中文
+    if !text.chars().any(|c| ('\u{80}'..='\u{FF}').contains(&c)) {
+        return text.to_string();
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let code = c as u32;
+        if code > 0xFF {
+            // 混进了真 Unicode 字符，说明整体不是「字节被当拉丁字母」，不动它
+            return text.to_string();
+        }
+        bytes.push(code as u8);
+    }
+    // 先看是不是「UTF-8 被当 Latin-1」：能按 UTF-8 解出中文就用它
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        if utf8.chars().any(is_cjk) {
+            return utf8.to_string();
+        }
+    }
+    let (decoded, _, had_errors) = encoding_rs::GBK.decode(&bytes);
+    if !had_errors && decoded.chars().any(is_cjk) {
+        return decoded.into_owned();
+    }
+    text.to_string()
 }
 
 /// 读第一张内嵌封面（ID3 APIC / FLAC PICTURE），解码交给界面做缩略图。
@@ -119,5 +165,40 @@ mod tests {
     fn extension_gate() {
         assert!(is_audio_file(&PathBuf::from("a.MP3")));
         assert!(!is_audio_file(&PathBuf::from("a.txt")));
+    }
+
+    /// 造一个「GBK 字节被当 Latin-1 解」的字符串，模拟老 ID3v1 标签。
+    fn as_latin1(text: &str) -> String {
+        let (bytes, _, _) = encoding_rs::GBK.encode(text);
+        bytes.iter().map(|b| *b as char).collect()
+    }
+
+    #[test]
+    fn repairs_gbk_tag_read_as_latin1() {
+        let broken = as_latin1("0091董文华 - 军港之夜");
+        assert!(broken.contains("¶"), "造出来的样本应该是乱码：{broken}");
+        assert_eq!(repair_legacy_encoding(&broken), "0091董文华 - 军港之夜");
+    }
+
+    #[test]
+    fn repairs_utf8_read_as_latin1() {
+        let broken: String = "你好".as_bytes().iter().map(|b| *b as char).collect();
+        assert_eq!(repair_legacy_encoding(&broken), "你好");
+    }
+
+    #[test]
+    fn keeps_plain_text() {
+        assert_eq!(repair_legacy_encoding("Beyond"), "Beyond");
+        assert_eq!(repair_legacy_encoding("晴天"), "晴天");
+        // 真 Latin-1 文本（法语）不该被动
+        let cafe = "Caf\u{e9}";
+        assert_eq!(repair_legacy_encoding(cafe), cafe);
+    }
+
+    #[test]
+    fn clean_text_strips_id3v1_padding() {
+        let broken = as_latin1("军港之夜");
+        let padded = format!("{broken}   \0");
+        assert_eq!(clean_text(&padded), "军港之夜");
     }
 }

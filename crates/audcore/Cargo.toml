@@ -10,4 +10,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 log.workspace = true
 lofty = "0.22"
+# 老 ID3v1 标签里塞 GBK 字节的情况很常见，需要一个 GBK 解码器
+encoding_rs = "0.8"
 dirs = "5"

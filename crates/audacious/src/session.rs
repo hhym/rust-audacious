@@ -55,7 +55,19 @@ pub fn save(playlist: &Playlist, position: f64) {
 pub fn load() -> Option<(Playlist, f64)> {
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<SessionFile>(&text) {
-        Ok(data) if !data.playlist.entries.is_empty() => Some((data.playlist, data.position)),
+        Ok(mut data) if !data.playlist.entries.is_empty() => {
+            // 老快照里可能存着按 Latin-1 解出来的中文标签（ID3v1 里其实是 GBK 字节），
+            // 读回来先修一遍——不然升级之后还得把本地库重新加一次才正常
+            for entry in &mut data.playlist.entries {
+                if entry.plugin.is_some() {
+                    continue;
+                }
+                entry.title = audcore::tags::clean_text(&entry.title);
+                entry.artist = audcore::tags::clean_text(&entry.artist);
+                entry.album = audcore::tags::clean_text(&entry.album);
+            }
+            Some((data.playlist, data.position))
+        }
         Ok(_) => None,
         Err(err) => {
             log::warn!("队列快照解析失败，忽略：{err}");
