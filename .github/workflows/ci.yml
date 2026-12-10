@@ -38,8 +38,10 @@ jobs:
 
   verify:
     name: verify_auddb.sh 端到端
-    # 脚本要真播音频：GitHub runner 没有声卡，只靠 Xvfb 也未必能推进时钟，
-    # 所以这一项不阻塞合并，失败时看日志人工判断。
+    # 脚本要真播音频：GitHub runner 没有声卡，应用起不来、时钟也推不动
+    # （试过一轮全是空值，说明 audtool 根本没连上进程）。
+    # 所以默认不跑，只在手动 workflow_dispatch 时跑，且失败不阻塞。
+    if: github.event_name == 'workflow_dispatch'
     continue-on-error: true
     runs-on: ubuntu-22.04
     needs: build-test
