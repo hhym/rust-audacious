@@ -401,7 +401,14 @@ pub fn add_cue(pl: &mut audcore::Playlist, cue: &std::path::Path) -> usize {
         Ok(tracks) => {
             let mut n = 0;
             for t in tracks {
-                pl.add_range(&t.audio, t.start, t.end, &t.title, &t.artist);
+                // 最后一轨没有"下一轨起点"可当终点，只能取文件总时长；
+                // ape/wv 上 symphonia 探不出来，这里再用 ffmpeg 探一次，
+                // 否则列表会把整张专辑的长度当成最后一首的时长。
+                let end = match t.end {
+                    Some(e) => Some(e),
+                    None => crate::engine::media_duration_any(&t.audio),
+                };
+                pl.add_range(&t.audio, t.start, end, &t.title, &t.artist);
                 n += 1;
             }
             n

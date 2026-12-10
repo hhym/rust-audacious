@@ -95,9 +95,27 @@ ok   mode=0 CUE 拆成 3 轨 / 三轨 1.0 / 位置推进 / 播第一轨 / 轨内
 
 `cargo check -p audacious-rs` 0 error；`cargo build --release -p audacious-rs -p audtool` 8m32s 通过，产物在 `target/release/`。
 
+## `.ape` / `.wv`：不走 ddb，走 ffmpeg 转码 + 区间裁
+
+这两个容器 vendored 的 ddb 内核（纯 symphonia）解不了，需要 C 插件 ABI 那一整套（`ddb-host`）。
+本轮改成本机 ffmpeg 兜底，代价是首次播放要转码一次：
+
+- `FFMPEG_EXTS` 里加了 `wv`（`ape` 本来就在）。命中这些扩展名时**不再白试一次 ddb**，直接交给 ffmpeg。
+- `open_range_with_fallback()`：symphonia 能解就按原文件裁区间；解不了就先把**整个文件**转成 PCM WAV
+  缓存一份，再在 wav 上 `SymSource::open_range(start, end)`。
+  没有在 ffmpeg 上直接 `-ss/-t`：那会给每条 CUE 轨各生成一份整轨缓存（20 轨专辑就是 20 份），
+  而且 fast-seek 会把切点落到帧边界上；wav 上 seek 是采样精确的，一份缓存服务整张专辑。
+- `engine::media_duration_any()`：CUE 最后一轨没有"下一轨起点"当终点，只能取文件总时长；
+  ape/wv 上 symphonia 探不到时长，这里用转码后的 wav 头再探一次。否则最后一轨会把**整张专辑**
+  的长度当成自己的（3 秒专辑里最后一轨显示 3.0 秒而不是 1.0 秒）。
+
+验收里加了 `.wv` 一节（`verify_auddb.sh` 31 项）：三轨时长都是 1.0、第 3 轨从 2.0 秒按区间起播、
+ddb 开/关两条路径都走通。
+
 ## 没做到的（下一轮）
 
-- **`.ape` / `.wv` 在 Windows 上仍拿不到**：ddb-rs 的 Windows 侧只走 Rust 解码，C 插件 ABI 那条路没打通。
+- **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；
+  要原生解，得把 `ddb-host` 与 C 插件二进制一起接进来。
 - **依赖已 vendored**：`ddb-abi`、`ddb-engine` 已放进本仓库 `crates/` 下，`crates/auddb` 依赖 `../ddb-abi`、`../ddb-engine`，clone 后直接可编；`ddb-host`（C 插件 ABI 那套）没有引入，`open_decoder` 由 auddb 自带 20 行实现。
 - **真机出声没验**：这台机器没声卡，只验到"解码 + 时间轴 + 分轨行为"，没验"输出到喇叭"。
 - **CUE 的 `INDEX 00` pre-gap 已按 CD 语义处理**：`INDEX 01` 仍是音轨起点，`INDEX 00` 记成 `CueTrack.pregap`，上一轨的终点取下一轨的 pre-gap 起点（没有再退到 `INDEX 01`）。pre-gap 这段音频本身不单独成轨——它属于下一轨但通常是静音，丢掉即可；残留在上一轨尾部的反而是错的。

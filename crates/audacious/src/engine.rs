@@ -503,7 +503,8 @@ impl NullPlayer {
             Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
             None => auddb::DdbSource::open(path),
         };
-        let mut decoder: Box<dyn NullDecode> = if std::env::var_os("DDB_ENGINE").is_some() {
+        let mut decoder: Box<dyn NullDecode> =
+            if std::env::var_os("DDB_ENGINE").is_some() && !needs_ffmpeg(&path) {
             match opened(&path) {
                 Ok(src) => {
                     used_ddb = true;
@@ -513,7 +514,7 @@ impl NullPlayer {
                 Err(err) => {
                     log::warn!("ddb 打不开 {}（{err}），静音解码回退 symphonia/ffmpeg", path.display());
                     let src = match range {
-                        Some((start, end)) => SymSource::open_range(&path, start, end)?,
+                        Some((start, end)) => open_range_with_fallback(&path, start, end)?.0,
                         None => open_with_fallback(&path)?.0,
                     };
                     Box::new(src)
@@ -521,7 +522,7 @@ impl NullPlayer {
             }
         } else {
             let src = match range {
-                Some((start, end)) => SymSource::open_range(&path, start, end)?,
+                Some((start, end)) => open_range_with_fallback(&path, start, end)?.0,
                 None => open_with_fallback(&path)?.0,
             };
             Box::new(src)
@@ -1177,7 +1178,9 @@ impl Engine {
 
         // DDB_ENGINE=1：本地文件改走 ddb-rs 的解码内核（CUE 分轨、ape、mp3 gapless 的宿主修正），
         // 输出仍然是 rodio 的 Sink，EQ 与频谱链一路不动。
-        if std::env::var_os("DDB_ENGINE").is_some() {
+        // aa/wv 这类格式 vendored 的 ddb 内核（纯 symphonia）解不了，硬试只会白跑一趟
+        // 再回退出转码；直接判给 ffmpeg 兜底。
+        if std::env::var_os("DDB_ENGINE").is_some() && !needs_ffmpeg(path) {
             let opened = match range {
                 Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
                 None => auddb::DdbSource::open(path),
@@ -1213,10 +1216,10 @@ impl Engine {
             }
         }
         let (decoder, _played, used_ffmpeg) = match range {
-            Some((start, end)) => match SymSource::open_range(path, start, end) {
-                Ok(src) => (src, path.to_path_buf(), false),
+            Some((start, end)) => match open_range_with_fallback(path, start, end) {
+                Ok(parts) => parts,
                 Err(err) => {
-                    // ffmpeg 兜底没有区间能力：宁可整文件放，也不要整轨消失
+                    // 连转码后裁区间都失败：宁可整文件放，也不要整轨消失
                     log::warn!("区间解码失败（{err}），改为整文件播放：{}", path.display());
                     open_with_fallback(path)?
                 }
@@ -1368,7 +1371,7 @@ fn tagged_length(entry: &audcore::Entry, decoder_len: f64) -> f64 {
 
 /// 这些扩展名 symphonia 基本解不了，直接走 ffmpeg。
 const FFMPEG_EXTS: &[&str] = &[
-    "ape", "wma", "wmv", "asf", "dts", "ac3", "eac3", "dsf", "dff", "tak", "tta", "amr",
+    "ape", "wv", "wma", "wmv", "asf", "dts", "ac3", "eac3", "dsf", "dff", "tak", "tta", "amr",
     "mka", "mpc", "ofr", "xm", "mod", "s3m", "it", "au", "spx", "caf",
 ];
 
@@ -1702,6 +1705,46 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
         anyhow::bail!("ffmpeg 转码失败：{}", err.trim().lines().last().unwrap_or("未知错误"));
     }
     Ok(out)
+}
+
+/// 区间 + 兜底：symphonia 直接能解就按原文件裁；解不了（ape/wv/tta 这类）先把整文件
+/// 转成 PCM WAV（同一文件只转一次），再在 wav 上裁区间。
+///
+/// 为什么不在 ffmpeg 上直接 `-ss/-t` 裁：那会给每一条 CUE 轨都生成一个转码文件，
+/// 一张 20 轨的专辑就是 20 份整轨大小的缓存；而在 wav 上 seek 是采样精确的，
+/// 一份缓存能服务整张专辑，切点也不会因为 ffmpeg 的 fast-seek 落到帧边界上。
+fn open_range_with_fallback(
+    path: &Path,
+    start: f64,
+    end: Option<f64>,
+) -> anyhow::Result<(SymSource, PathBuf, bool)> {
+    if !needs_ffmpeg(path) {
+        match SymSource::open_range(path, start, end) {
+            Ok(src) => return Ok((src, path.to_path_buf(), false)),
+            Err(err) => {
+                log::warn!("symphonia 区间打不开 {}（{err}），试试 ffmpeg 转码", path.display());
+            }
+        }
+    }
+    let wav = transcode(path)?;
+    let src = SymSource::open_range(&wav, start, end)?;
+    Ok((src, wav, true))
+}
+
+/// 探时长：symphonia 能解就用它，解不了（ape/wv/tta…）走 ffmpeg 转码后的 wav 头。
+///
+/// 为什么需要这条：CUE 的最后一轨没有下一轨起点可当终点，只能取"文件总时长"。
+/// ape/wv 上 symphonia 探不出来时 `end` 会是 None，列表就把**整张专辑**的长度
+/// 当成最后一首的时长（3 秒的专辑里最后一轨显示 3.0 秒而不是 1.0 秒）。
+pub fn media_duration_any(path: &Path) -> Option<f64> {
+    if let Some(d) = auddb::media_duration(path) {
+        return Some(d);
+    }
+    let wav = transcode(path).ok()?;
+    SymSource::open(&wav)
+        .ok()
+        .and_then(|s| s.total_duration())
+        .map(|d| d.as_secs_f64())
 }
 
 /// 先按原文件开，失败（或格式明显 symphonia 不支持）再用 ffmpeg 转码后开。

@@ -244,5 +244,59 @@ sys.exit(0 if added == '2' and abs(l1 - 50/75) < 0.02 and abs(l2 - 1.0) < 0.02 e
 PYPG
 stop_app
 
+echo "== FFmpeg 兜底格式上的 CUE 分轨（.wv）=="
+# symphonia 解不了 wavpack，ddb 也解不了（vendored 内核没有 C 插件）。
+# 正解：先整文件转成 PCM WAV 缓存一次，再在 wav 上按区间裁——采样精确、缓存只一份。
+if command -v ffmpeg >/dev/null 2>&1; then
+  ffmpeg -hide_banner -loglevel error -y -i "$WORK/tone.wav" -c:a wavpack "$WORK/tone.wv" 2>/dev/null
+  cat > "$WORK/tones-wv.cue" <<'CUE'
+FILE "tone.wv" WAVE
+  TRACK 01 AUDIO
+    TITLE "WV-1"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "WV-2"
+    INDEX 01 00:01:00
+  TRACK 03 AUDIO
+    TITLE "WV-3"
+    INDEX 01 00:02:00
+CUE
+  for mode in 1 0; do
+    start_app "$mode" "wv-$mode"
+    "$TOOL" playlist-clear >/dev/null 2>&1
+    added=$("$TOOL" playlist-add "$WORK/tones-wv.cue" 2>/dev/null | tr -d '\r')
+    l1=$("$TOOL" playlist-song 1 2>/dev/null | field length)
+    l2=$("$TOOL" playlist-song 2 2>/dev/null | field length)
+    l3=$("$TOOL" playlist-song 3 2>/dev/null | field length)
+    python3 - "$added" "$l1" "$l2" "$l3" <<'PYWV' && ok "mode=$mode .wv CUE 三轨都是 1.0s（$l1/$l2/$l3）" || bad "mode=$mode .wv CUE 时长不对（add=$added $l1/$l2/$l3）"
+import sys
+added = sys.argv[1]
+lens = [float(x) for x in sys.argv[2:5]]
+sys.exit(0 if added == '3' and all(abs(l - 1.0) < 0.03 for l in lens) else 1)
+PYWV
+    # 第 3 轨（2.0→3.0）必须真能从 2.0 起播，而不是把整个文件从头放
+    "$TOOL" playlist-play 3 >/dev/null 2>&1
+    sleep 1.35
+    T3=$("$TOOL" current-info 2>/dev/null)
+    t3t=$(echo "$T3" | field title); t3p=$(echo "$T3" | field position); t3s=$(echo "$T3" | field status)
+    python3 - "$t3t" "$t3p" "$t3s" <<'PYWVP' && ok "mode=$mode .wv 第 3 轨按区间播（1.35s 后 $t3t / ${t3p}s / $t3s）" || bad "mode=$mode .wv 第 3 轨播成了整文件（$t3t / ${t3p}s / $t3s）"
+import sys
+title, pos, st = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+# 第 3 轨 [2.0,3.0) 长 1.0 秒：1.35 秒后应该已经切轨/停下；
+# 若错误地把整个 3 秒文件从头放，会看到仍停在 WV-3 且位置越过 1.05。
+sys.exit(0 if (title != 'WV-3' or st == 'stopped' or pos <= 1.05) else 1)
+PYWVP
+    # 第一次跑会打"FFmpeg 转码"，之后命中缓存就没有这行，两种都算走通
+    if grep -q "FFmpeg 转码" "$WORK/wv-$mode.log" || ls "${TMPDIR:-/tmp}"/audacious-rs-ffmpeg/*.wav >/dev/null 2>&1; then
+      ok "mode=$mode .wv 走了 ffmpeg 转码/缓存"
+    else
+      bad "mode=$mode .wv 没走 ffmpeg 转码"
+    fi
+    stop_app
+  done
+else
+  echo "  skip 没有 ffmpeg，跳过 .wv 兜底用例"
+fi
+
 echo "== 结果：$PASS 通过，$FAIL 失败 =="
 [ "$FAIL" -eq 0 ]
