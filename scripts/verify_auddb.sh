@@ -292,6 +292,29 @@ PYWVP
     else
       bad "mode=$mode .wv 没走 ffmpeg 转码"
     fi
+    # 加列表后应立刻挂后台预热；热缓存时可能已经转好，不打日志，两种都算过
+    if grep -q "预热转码" "$WORK/wv-$mode.log" || ls "${TMPDIR:-/tmp}"/audacious-rs-ffmpeg/*.flac >/dev/null 2>&1; then
+      ok "mode=$mode 后台预热转码有动作"
+    else
+      bad "mode=$mode 没有后台预热"
+    fi
+    # 兜底路径轨内 seek 靠重开 sink 落地，位置基准必须是绝对时间轴。
+    # 注意要在整文件上验：CUE 轨只有 1 秒，seek 1.5 会越过段尾被收口。
+    "$TOOL" playlist-clear >/dev/null 2>&1
+    "$TOOL" playlist-add "$WORK/tone.wv" >/dev/null 2>&1
+    "$TOOL" playlist-play 1 >/dev/null 2>&1
+    sleep 0.35
+    "$TOOL" seek 1.5 >/dev/null 2>&1
+    sleep 0.65
+    S=$("$TOOL" current-info 2>/dev/null)
+    sp=$(echo "$S" | field position); ss=$(echo "$S" | field status)
+    python3 - "$sp" "$ss" <<'PYWS' && ok "mode=$mode 兜底整文件 seek 1.5 后位置 ${sp}s" || bad "mode=$mode 兜底 seek 后位置 ${sp}s（$ss）"
+import sys
+pos, st = float(sys.argv[1]), sys.argv[2]
+# 3 秒文件 seek 到 1.5 再放 0.65 秒，位置应落在 1.45~2.45；
+# 基准没重置会看到 ~0.6，用旧相对量加会越过 2.6。
+sys.exit(0 if st != 'stopped' and 1.45 <= pos <= 2.45 else 1)
+PYWS
     stop_app
   done
 else

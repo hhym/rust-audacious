@@ -176,6 +176,33 @@ Windows 真机验收：3 秒 3 轨 / 10 秒 5 轨连续 CUE，日志里只有一
   之后 `ffmpeg_path()` 一律返回 None，`.ape/.wv` 全部报「没有找到 ffmpeg」。换机器/排查时先看
   程序目录里有没有它，删掉即可恢复。
 
+## v5.44.2：冷起播从 4.5 秒压到 0.2 秒
+
+`playlist-add` 之后不再等用户点播放才转码，而是立刻把一个后台任务挂上去：
+
+- 三条入口都会触发预热：`audtool playlist-add`（`ipc_server.rs`）、拖拽/打开文件（`app::add_paths`）、
+  扫描目录（`app::poll_scan`）。新增条目的路径从 `before..pl.len()` 里取，只转 `needs_ffmpeg` 的格式。
+- 预热是**单线程串行**的（`WARM_RUNNING` 忙时丢弃新请求），和起播共用同一把 key 锁：
+  用户真点播放时会等在锁上，拿到的是刚转好的缓存，不会重复转一遍。
+- 底栏（队列旁边）显示 `转码缓存 0/1 文件名`，状态来自 `engine::warm_transcode_state()`。
+- 实测（28MB / 258 秒真 APE，冷缓存）：`playlist-add` 171ms，预热 5.5s 后台转完，
+  之后 `play → position 0.38s @0.5s`，即 **~0.2 秒出声**；此前冷缓存起播要 4.5 秒。
+
+缓存也做成可见、可清：
+
+- 设置页「解码插件」下多一行 `转码缓存 N 个文件 · X MB`，旁边「清理」调 `clear_transcode_cache()`
+  一次删掉 `%TEMP%\audacious-rs-ffmpeg\*`，下次播放重新转。
+- `transcode_key()` 把 path + 文件长度 + mtime 哈希成 key（`DefaultHasher` 固定 seed，跨进程一致），
+  `transcode_cached()` 用来判断命中，避免旧逻辑里"转码前先 stat 输出文件"的重复代码。
+
+`scripts/verify_auddb.sh` 加了两条断言（`.wv` 段内）：加列表后必须看到 `预热转码`（或已有 flac 缓存），
+以及兜底路径 `seek 1.5` 后再放 0.65s，位置必须落在 1.45~2.45——位置基准没重置就会看到 ~0.6。
+
+CI 也补上了（`.github/workflows/ci.yml`）：`ubuntu-22.04` 上装 openssl/alsa/wayland/xkb 依赖，
+跑 `cargo build --release --workspace` + 三个 crate 的单测；另有一个 `verify` job 跑端到端脚本，
+标了 `continue-on-error`——GitHub runner 没声卡，播放时钟可能推不动，只作参考不阻塞合并。
+
+
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；

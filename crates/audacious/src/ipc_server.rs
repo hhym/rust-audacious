@@ -193,6 +193,7 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
         }
         "playlist-add" => {
             let mut added = 0usize;
+            let before = pl.len();
             for i in 0..req.args.len() {
                 let Some(path) = req.arg_str(i) else { continue };
                 let path = PathBuf::from(path);
@@ -214,6 +215,12 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
                     }
                 }
             }
+            // 新加进来的 ape/wv 先丢后台转码，用户点播放时缓存就绪
+            let new_paths: Vec<PathBuf> = (before..pl.len())
+                .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
+                .collect();
+            drop(pl);
+            crate::engine::warm_transcode_start(new_paths);
             Response::ok(json!(added))
         }
         "playlist-shuffle" => {

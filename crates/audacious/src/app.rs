@@ -813,12 +813,18 @@ impl App {
             self.toast(self.t("正在扫描目录…", "Scanning folders…").to_string());
             return;
         }
-        let added = {
+        let (added, new_paths) = {
             let Ok(mut pl) = self.shared.playlist.lock() else {
                 return;
             };
-            ipc_server::add_paths(&mut pl, paths)
+            let before = pl.len();
+            let added = ipc_server::add_paths(&mut pl, paths);
+            let new_paths = (before..pl.len())
+                .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
+                .collect::<Vec<_>>();
+            (added, new_paths)
         };
+        crate::engine::warm_transcode_start(new_paths);
         self.shared.send(Cmd::Refresh);
         if added > 0 {
             self.toast(format!("已添加 {added} 首"));
@@ -841,7 +847,7 @@ impl App {
         self.dir_scan_stop = None;
         self.dir_scan_at = None;
         let count = files.len();
-        let added = {
+        let (added, new_paths) = {
             let Ok(mut pl) = self.shared.playlist.lock() else {
                 return;
             };
@@ -853,8 +859,12 @@ impl App {
                     pl.add_path(f);
                 }
             }
-            pl.len().saturating_sub(before)
+            let new_paths = (before..pl.len())
+                .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
+                .collect::<Vec<_>>();
+            (pl.len().saturating_sub(before), new_paths)
         };
+        crate::engine::warm_transcode_start(new_paths);
         self.shared.send(Cmd::Refresh);
         if added > 0 {
             self.toast(format!(
@@ -1339,6 +1349,23 @@ impl App {
                         .small()
                         .color(p.dim),
                     );
+                    // 加列表后后台在给 ape/wv 转 FLAC 缓存：底栏说一声，别让用户以为卡住
+                    let (warming, wdone, wtotal, wname) = crate::engine::warm_transcode_state();
+                    if warming {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}/{} {}",
+                                self.t("转码缓存", "Caching"),
+                                wdone,
+                                wtotal,
+                                wname
+                            ))
+                            .small()
+                            .color(p.dim),
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(400));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
                         let port = if self.port > 0 {
@@ -2543,6 +2570,33 @@ impl App {
                     .small()
                     .color(p.dim),
                 );
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (files, bytes) = crate::engine::transcode_cache_stats();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} {} · {:.1} MB",
+                            self.t("转码缓存", "Transcode cache"),
+                            files,
+                            self.t("个文件", "files"),
+                            bytes as f64 / 1_048_576.0
+                        ))
+                        .small()
+                        .color(p.dim),
+                    );
+                    if ui
+                        .small_button(self.t("清理", "Clear"))
+                        .on_hover_text(self.t(
+                            "删掉 %TEMP% 里转好的 FLAC，下次播放会重新转",
+                            "Delete cached FLAC files; they get re-created on next play",
+                        ))
+                        .clicked()
+                    {
+                        let n = crate::engine::clear_transcode_cache();
+                        self.toast = Some((format!("已清理 {n} 个转码缓存"), Instant::now()));
+                    }
+                });
 
                 ui.separator();
                 ui.label(

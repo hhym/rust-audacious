@@ -1866,6 +1866,128 @@ pub fn cleanup_transcode_cache() {
     }
 }
 
+/// 加列表后的预热：`.ape/.wv` 这类要先转码的文件在后台先转一遍，
+/// 用户点播放时缓存已经好了，不用干等第一次的 4 秒。
+#[derive(Clone, Default)]
+struct WarmJob {
+    running: bool,
+    done: usize,
+    total: usize,
+    current: String,
+}
+
+static WARM_JOB: Mutex<Option<WarmJob>> = Mutex::new(None);
+static WARM_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn warm_set(f: impl FnOnce(&mut WarmJob)) {
+    let mut guard = match WARM_JOB.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    f(guard.get_or_insert_with(WarmJob::default));
+}
+
+/// 底栏轮询：(是否在转, 已完成, 总数, 当前文件名)
+pub fn warm_transcode_state() -> (bool, usize, usize, String) {
+    let guard = match WARM_JOB.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    match guard.as_ref() {
+        Some(j) if j.running => (true, j.done, j.total, j.current.clone()),
+        _ => (false, 0, 0, String::new()),
+    }
+}
+
+/// 把需要 ffmpeg 的文件丢给一个后台线程顺序转码，已经在缓存里的直接跳过。
+/// 同时只跑一个预热线程：忙的时候新请求直接丢弃（下次加列表会再补）。
+pub fn warm_transcode_start(paths: Vec<PathBuf>) {
+    if ffmpeg_path().is_none() {
+        return;
+    }
+    let todo: Vec<PathBuf> = {
+        let mut seen = std::collections::HashSet::new();
+        paths
+            .into_iter()
+            .filter(|p| needs_ffmpeg(p) && p.is_file() && !transcode_cached(p))
+            .filter(|p| seen.insert(p.clone()))
+            .collect()
+    };
+    if todo.is_empty() || WARM_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let total = todo.len();
+    warm_set(|j| {
+        j.running = true;
+        j.done = 0;
+        j.total = total;
+        j.current = String::new();
+    });
+    log::info!("预热转码开始：{total} 个文件");
+    let spawned = std::thread::Builder::new()
+        .name("transcode-warm".into())
+        .spawn(move || {
+            for (i, path) in todo.iter().enumerate() {
+                warm_set(|j| {
+                    j.done = i;
+                    j.current = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                });
+                if let Err(err) = transcode(path) {
+                    log::warn!("预热转码失败 {}：{err}", path.display());
+                }
+            }
+            warm_set(|j| {
+                j.running = false;
+                j.done = total;
+                j.total = total;
+                j.current = String::new();
+            });
+            WARM_RUNNING.store(false, Ordering::SeqCst);
+            log::info!("预热转码完成：{total} 个文件");
+        });
+    if spawned.is_err() {
+        WARM_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 设置页显示：转码缓存（文件数, 字节数）
+pub fn transcode_cache_stats() -> (usize, u64) {
+    let dir = transcode_cache_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// 清空转码缓存（设置页「清理」按钮）。
+pub fn clear_transcode_cache() -> usize {
+    let dir = transcode_cache_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    log::info!("转码缓存已清理：{removed} 个文件");
+    removed
+}
+
 /// 每个缓存 key 一把锁：起播、兜底重试、时长兜底可能同时要同一份缓存，
 /// 不能让它俩同时跑 ffmpeg 往一个文件里写。
 fn transcode_slot(key: &str) -> Arc<Mutex<()>> {
@@ -1879,13 +2001,9 @@ fn transcode_slot(key: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
-/// 用 ffmpeg 把任意格式转成无损 FLAC，返回缓存文件路径（同一文件只转一次）。
-///
-/// 为什么不是 PCM WAV：一张 4 分半的立体声专辑转成 WAV 是 45MB，FLAC 只要三分之一；
-/// symphonia 解 FLAC 和 WAV 一样按样本裁区间，seek 也是采样精确的，听感没有任何差别。
-fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
+/// 缓存 key：路径 + 大小 + 修改时间。同一文件内容变了就换一份缓存。
+fn transcode_key(path: &Path) -> anyhow::Result<String> {
     use std::hash::{Hash, Hasher};
-    let bin = ffmpeg_path().ok_or_else(|| anyhow::anyhow!("没有找到 ffmpeg"))?;
     let meta = std::fs::metadata(path)?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
@@ -1895,7 +2013,25 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
             d.as_secs().hash(&mut hasher);
         }
     }
-    let key = format!("{:016x}", hasher.finish());
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+/// 这个文件是不是已经有转好的缓存（预热、时长探测都先问它，别白转一遍）。
+fn transcode_cached(path: &Path) -> bool {
+    let Ok(key) = transcode_key(path) else {
+        return false;
+    };
+    let out = transcode_cache_dir().join(format!("{key}.flac"));
+    std::fs::metadata(&out).map(|m| m.len() > 1024).unwrap_or(false)
+}
+
+/// 用 ffmpeg 把任意格式转成无损 FLAC，返回缓存文件路径（同一文件只转一次）。
+///
+/// 为什么不是 PCM WAV：一张 4 分半的立体声专辑转成 WAV 是 45MB，FLAC 只要三分之一；
+/// symphonia 解 FLAC 和 WAV 一样按样本裁区间，seek 也是采样精确的，听感没有任何差别。
+fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
+    let bin = ffmpeg_path().ok_or_else(|| anyhow::anyhow!("没有找到 ffmpeg"))?;
+    let key = transcode_key(path)?;
 
     let dir = transcode_cache_dir();
     std::fs::create_dir_all(&dir)?;
