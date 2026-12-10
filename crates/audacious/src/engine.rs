@@ -1200,10 +1200,6 @@ impl Engine {
         Ok((sink, sample_rate))
     }
 
-    fn try_device_start(&mut self, path: &Path) -> anyhow::Result<(Sink, StreamInfo)> {
-        self.try_device_start_at(path, None, None)
-    }
-
     /// 按当前开关选一条解码路径，返回统一包装的解码源。
     ///
     /// 之所以要这一层：`try_device_start_at`（新建 sink）与 `prefetch_next`（往现有 sink 里追）
