@@ -62,8 +62,28 @@ fn open_decoder(
 }
 
 pub fn media_duration(path: &Path) -> Option<f64> {
+    // symphonia 对 ape/wv/tta 这类容器只能靠「猜」：内置的 mp3 解复用器会把整个文件当成
+    // 一帧帧垃圾扫过去（28MB 的专辑能刷出 5 千多行 warn，还要几百毫秒）。这类格式的时长
+    // 交给上层 ffmpeg 兜底去算，这里直接判否，别硬试。
+    if !symphonia_maybe_knows(path) {
+        return None;
+    }
     let track = ddb_engine::Track::new(path);
     open_decoder(&track).ok().and_then(|d| d.duration())
+}
+
+/// 按扩展名判断 symphonia 默认注册的解复用器有没有戏；没戏就别让它去猜。
+fn symphonia_maybe_knows(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "flac" | "mp3" | "wav" | "wave" | "ogg" | "oga" | "opus" | "m4a" | "mp4" | "aac" | "adts"
+            | "caf"
+    )
 }
 
 /// 没写 `FILE` 时的兜底：按 CUE 同名音频猜扩展名（CUE + 同名 flac/wav 是最常见的发片方式）。
@@ -434,6 +454,22 @@ mod tests {
         let tracks = cue_tracks(&cue).expect("同名音频应该能猜到");
         assert_eq!(tracks.len(), 1);
         assert!(tracks[0].audio.ends_with("noFile.wav"));
+    }
+
+    /// ape/wv 这类 symphonia 只认识扩展名外的容器：别把整文件交给它逐帧猜。
+    #[test]
+    fn duration_probe_skips_containers_symphonia_cannot_read() {
+        use std::path::Path;
+        assert!(!symphonia_maybe_knows(Path::new("album.ape")));
+        assert!(!symphonia_maybe_knows(Path::new("album.WV")));
+        assert!(!symphonia_maybe_knows(Path::new("album.tta")));
+        assert!(symphonia_maybe_knows(Path::new("album.flac")));
+        assert!(symphonia_maybe_knows(Path::new("album.MP3")));
+        assert!(symphonia_maybe_knows(Path::new("album.wav")));
+        assert!(
+            media_duration(Path::new("album.ape")).is_none(),
+            "不存在的 ape 不该被探成某个时长"
+        );
     }
 
 }

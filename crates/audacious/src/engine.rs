@@ -1887,8 +1887,13 @@ fn open_range_with_fallback(
 /// ape/wv 上 symphonia 探不出来时 `end` 会是 None，列表就把**整张专辑**的长度
 /// 当成最后一首的时长（3 秒的专辑里最后一轨显示 3.0 秒而不是 1.0 秒）。
 pub fn media_duration_any(path: &Path) -> Option<f64> {
-    if let Some(d) = auddb::media_duration(path) {
-        return Some(d);
+    // ape/wv/tta 这类 symphonia 认识不了的格式别让它硬试：symphonia 的 mp3 解复用器
+    // 会把整个 APE 文件当成 mpeg 帧一帧帧扫过去（28MB 的专辑能刷出 40 万行 warn，
+    // 还要卡住 IPC 好几秒）。反正最后也是转码，直接看 wav 头又快又安静。
+    if !needs_ffmpeg(path) {
+        if let Some(d) = auddb::media_duration(path) {
+            return Some(d);
+        }
     }
     let wav = transcode(path).ok()?;
     SymSource::open(&wav)
