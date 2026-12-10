@@ -246,7 +246,7 @@ stop_app
 
 echo "== FFmpeg 兜底格式上的 CUE 分轨（.wv）=="
 # symphonia 解不了 wavpack，ddb 也解不了（vendored 内核没有 C 插件）。
-# 正解：先整文件转成 PCM WAV 缓存一次，再在 wav 上按区间裁——采样精确、缓存只一份。
+# 正解：先整文件转成无损 FLAC 缓存一次，再在 flac 上按区间裁——采样精确、缓存只一份。
 if command -v ffmpeg >/dev/null 2>&1; then
   ffmpeg -hide_banner -loglevel error -y -i "$WORK/tone.wav" -c:a wavpack "$WORK/tone.wv" 2>/dev/null
   cat > "$WORK/tones-wv.cue" <<'CUE'
@@ -287,7 +287,7 @@ title, pos, st = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 sys.exit(0 if (title != 'WV-3' or st == 'stopped' or pos <= 1.05) else 1)
 PYWVP
     # 第一次跑会打"FFmpeg 转码"，之后命中缓存就没有这行，两种都算走通
-    if grep -q "FFmpeg 转码" "$WORK/wv-$mode.log" || ls "${TMPDIR:-/tmp}"/audacious-rs-ffmpeg/*.wav >/dev/null 2>&1; then
+    if grep -q "FFmpeg 转码" "$WORK/wv-$mode.log" || ls "${TMPDIR:-/tmp}"/audacious-rs-ffmpeg/*.flac >/dev/null 2>&1; then
       ok "mode=$mode .wv 走了 ffmpeg 转码/缓存"
     else
       bad "mode=$mode .wv 没走 ffmpeg 转码"

@@ -944,10 +944,58 @@ impl Engine {
             }
             return;
         }
-        if let Some(sink) = &self.sink {
-            if sink.try_seek(Duration::from_secs_f64(target)).is_ok() {
-                if let Ok(mut st) = self.state.lock() {
-                    st.position = target;
+        if self.sink.is_some() {
+            // 非 ddb（symphonia / ffmpeg 兜底）这条路上 `Sink::try_seek` 能跳，但跳完
+            // `get_pos()` 的基准就乱了（UI 会从跳转点继续往下淌原进度），所以跟 ddb
+            // 一样重开一个 sink：新源直接在段内 `target` 处起播，位置从 0 数。
+            let cur = self
+                .playlist
+                .lock()
+                .ok()
+                .and_then(|p| p.playing.or(p.selected));
+            if let Some(idx) = cur {
+                let entry = self.playlist.lock().ok().and_then(|p| p.get(idx).cloned());
+                if let Some(entry) = entry {
+                    if let Ok(media_path) = local_media_path(&entry.path) {
+                        let range = entry.range.map(|r| (r.start, r.end));
+                        if let Some(old) = self.sink.take() {
+                            old.stop();
+                        }
+                        match self.try_device_start_at(&media_path, Some(target), range) {
+                            Ok((sink, info)) => {
+                                self.sink = Some(sink);
+                                self.ddb_pos_base = target;
+                                self.chain = vec![(idx, info.length, info.done)];
+                                self.chain_cursor = Some(0);
+                                self.prefetch_tried = None;
+                                self.last_raw = 0.0;
+                                if let Ok(mut st) = self.state.lock() {
+                                    st.position = target;
+                                    st.length = info.length;
+                                }
+                                log::info!(
+                                    "seek 到 {target:.3}s（重开 sink，段长 {:.3}s）",
+                                    info.length
+                                );
+                            }
+                            Err(err) => {
+                                log::warn!("seek 重开 sink 失败（{err}），回到本轨开头");
+                                self.start(idx);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            // 队列里找不到当前条目（极少见）时才退回旧 sink 的 try_seek
+            if let Some(sink) = &self.sink {
+                let raw_before = sink.get_pos().as_secs_f64();
+                if sink.try_seek(Duration::from_secs_f64(target)).is_ok() {
+                    self.ddb_pos_base = (target - raw_before).max(0.0);
+                    self.last_raw = raw_before;
+                    if let Ok(mut st) = self.state.lock() {
+                        st.position = target;
+                    }
                 }
             }
         } else if let Some(null) = &self.null {
@@ -1241,7 +1289,15 @@ impl Engine {
             },
             None => open_with_fallback(path)?,
         };
-        Ok(BuiltSource { src: AnySource::Sym(src), ddb: false, ffmpeg: used_ffmpeg })
+        let mut src = AnySource::Sym(src);
+        if let Some(secs) = seek {
+            // symphonia：`seek` 是曲目内秒，`SymSource::try_seek` 自己会加上 range.start
+            // 换成文件里的绝对时间，所以这里直接往下传。
+            if let Err(err) = Source::try_seek(&mut src, Duration::from_secs_f64(secs)) {
+                log::warn!("兜底源 seek 到 {secs:.3}s 失败：{err}");
+            }
+        }
+        Ok(BuiltSource { src, ddb: false, ffmpeg: used_ffmpeg })
     }
 
     /// 同一文件、区间首尾相接时，把下一段提前追到**同一个** sink 上。
@@ -1810,7 +1866,23 @@ pub fn cleanup_transcode_cache() {
     }
 }
 
-/// 用 ffmpeg 把任意格式转成 PCM WAV，返回缓存文件路径（同一文件只转一次）。
+/// 每个缓存 key 一把锁：起播、兜底重试、时长兜底可能同时要同一份缓存，
+/// 不能让它俩同时跑 ffmpeg 往一个文件里写。
+fn transcode_slot(key: &str) -> Arc<Mutex<()>> {
+    type Slots = Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>;
+    static SLOTS: std::sync::OnceLock<Slots> = std::sync::OnceLock::new();
+    let map = SLOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// 用 ffmpeg 把任意格式转成无损 FLAC，返回缓存文件路径（同一文件只转一次）。
+///
+/// 为什么不是 PCM WAV：一张 4 分半的立体声专辑转成 WAV 是 45MB，FLAC 只要三分之一；
+/// symphonia 解 FLAC 和 WAV 一样按样本裁区间，seek 也是采样精确的，听感没有任何差别。
 fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
     let bin = ffmpeg_path().ok_or_else(|| anyhow::anyhow!("没有找到 ffmpeg"))?;
@@ -1827,14 +1899,23 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
 
     let dir = transcode_cache_dir();
     std::fs::create_dir_all(&dir)?;
-    let out = dir.join(format!("{key}.wav"));
+    let out = dir.join(format!("{key}.flac"));
+    // 同一个 key 同时可能被好几条线程要（起播、兜底重试、时长探测），
+    // 两个 ffmpeg 往同一个文件里写会互相截断，所以按 key 串行。
+    let slot = transcode_slot(&key);
+    let _busy = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(m) = std::fs::metadata(&out) {
-        if m.len() > 44 {
+        if m.len() > 1024 {
             return Ok(out);
         }
     }
 
+    // 先写 .part 再换名：中途崩溃或被杀只留一个垃圾 .part，不会留下半截 flac
+    // 被后面当成「转好了」直接播放（那会得到 0.3 秒就断的音频）。
+    let tmp = dir.join(format!("{key}.flac.part"));
+    let _ = std::fs::remove_file(&tmp);
     log::info!("FFmpeg 转码：{} → {}", path.display(), out.display());
+    let started = std::time::Instant::now();
     let output = std::process::Command::new(&bin)
         .arg("-hide_banner")
         .arg("-loglevel")
@@ -1846,22 +1927,55 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
         .arg("-map")
         .arg("0:a:0")
         .arg("-c:a")
-        .arg("pcm_s16le")
-        .arg(&out)
+        .arg("flac")
+        // `.part` 这种临时后缀 ffmpeg 认不出容器，必须显式点名 flac，
+        // 否则报 `Error initializing the muxer ... Invalid argument`。
+        .arg("-f")
+        .arg("flac")
+        .arg(&tmp)
         .output()?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        let _ = std::fs::remove_file(&out);
-        anyhow::bail!("ffmpeg 转码失败：{}", err.trim().lines().last().unwrap_or("未知错误"));
+        let tail = err
+            .trim()
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let reason = if tail.is_empty() {
+            "stderr 为空（进程被杀或写盘被拒）".to_string()
+        } else {
+            tail
+        };
+        log::warn!(
+            "FFmpeg 转码失败（exit={:?}，输出 {} B）：{}",
+            output.status.code(),
+            std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0),
+            reason
+        );
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("ffmpeg 转码失败：{reason}");
     }
+    std::fs::rename(&tmp, &out)?;
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    log::info!(
+        "FFmpeg 转码完成：{}（{:.1}s，缓存 {:.1} MB）",
+        path.display(),
+        started.elapsed().as_secs_f64(),
+        size as f64 / 1_048_576.0
+    );
     Ok(out)
 }
 
 /// 区间 + 兜底：symphonia 直接能解就按原文件裁；解不了（ape/wv/tta 这类）先把整文件
-/// 转成 PCM WAV（同一文件只转一次），再在 wav 上裁区间。
+/// 转成无损 FLAC（同一文件只转一次），再在 flac 上裁区间。
 ///
 /// 为什么不在 ffmpeg 上直接 `-ss/-t` 裁：那会给每一条 CUE 轨都生成一个转码文件，
-/// 一张 20 轨的专辑就是 20 份整轨大小的缓存；而在 wav 上 seek 是采样精确的，
+/// 一张 20 轨的专辑就是 20 份整轨大小的缓存；而在 flac 上 seek 是采样精确的，
 /// 一份缓存能服务整张专辑，切点也不会因为 ffmpeg 的 fast-seek 落到帧边界上。
 fn open_range_with_fallback(
     path: &Path,
@@ -1881,7 +1995,7 @@ fn open_range_with_fallback(
     Ok((src, wav, true))
 }
 
-/// 探时长：symphonia 能解就用它，解不了（ape/wv/tta…）走 ffmpeg 转码后的 wav 头。
+/// 探时长：symphonia 能解就用它，解不了（ape/wv/tta…）读 `ffmpeg -i` 的 `Duration:` 头。
 ///
 /// 为什么需要这条：CUE 的最后一轨没有下一轨起点可当终点，只能取"文件总时长"。
 /// ape/wv 上 symphonia 探不出来时 `end` 会是 None，列表就把**整张专辑**的长度
@@ -1889,17 +2003,58 @@ fn open_range_with_fallback(
 pub fn media_duration_any(path: &Path) -> Option<f64> {
     // ape/wv/tta 这类 symphonia 认识不了的格式别让它硬试：symphonia 的 mp3 解复用器
     // 会把整个 APE 文件当成 mpeg 帧一帧帧扫过去（28MB 的专辑能刷出 40 万行 warn，
-    // 还要卡住 IPC 好几秒）。反正最后也是转码，直接看 wav 头又快又安静。
+    // 还要卡住 IPC 好几秒）。
     if !needs_ffmpeg(path) {
         if let Some(d) = auddb::media_duration(path) {
             return Some(d);
         }
+    } else if let Some(d) = ffmpeg_probe_duration(path) {
+        // APE/MPC 的文件头里就写着总样本数，ffmpeg 只读头就能给出 `Duration:`，0.1 秒的事。
+        // 这条一定要在转码之前——否则加一张 CUE 专辑就要整盘转码一次，IPC 直接等到超时。
+        return Some(d);
     }
-    let wav = transcode(path).ok()?;
-    SymSource::open(&wav)
+    // 兜底：读不出（或者 ffmpeg 不认）就真转一遍再看头
+    let cache = transcode(path).ok()?;
+    SymSource::open(&cache)
         .ok()
         .and_then(|s| s.total_duration())
         .map(|d| d.as_secs_f64())
+}
+
+/// 用 `ffmpeg -i` 打在 stderr 上的那行 `Duration: hh:mm:ss.ss` 探时长。
+///
+/// 没有输出参数时 ffmpeg 会报「至少要给一个输出文件」并以非 0 退出，但头信息已经打完了，
+/// 所以这里**不看退出码**，只解析 stderr。
+fn ffmpeg_probe_duration(path: &Path) -> Option<f64> {
+    let bin = ffmpeg_path()?;
+    let out = std::process::Command::new(bin)
+        .arg("-hide_banner")
+        .arg("-i")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_ffmpeg_duration(&String::from_utf8_lossy(&out.stderr))
+}
+
+/// 从 ffmpeg 输出里抠 `Duration: 00:04:18.33, start: ...`，转成秒。
+fn parse_ffmpeg_duration(text: &str) -> Option<f64> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("Duration:"))?;
+    // `Duration: N/A` 表示读不出总长（流式输入常见）
+    let stamp = line.split_whitespace().nth(1)?.trim_end_matches(',');
+    let mut parts = stamp.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    if total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// 两条解码路径产出的源类型不同（ddb / symphonia），但都要能塞进同一个 `Sink`。
@@ -2042,6 +2197,28 @@ fn path_format(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ffmpeg 的 `Duration:` 行要能直接转成秒，读不出时要老实给 None。
+    #[test]
+    fn parses_ffmpeg_duration_line() {
+        let sample = "\
+[ape @ 000001f0] Input #0, ape, from 'zhang.ape':
+  Duration: 00:04:18.33, start: 0.000000, bitrate: 877 kb/s
+";
+        let d = parse_ffmpeg_duration(sample).expect("应该能解析");
+        assert!((d - 258.33).abs() < 0.01, "实际 {d}");
+
+        // 超过一小时的整轨
+        let long = "  Duration: 01:02:03.50, start: 0.000000, bitrate: 320 kb/s\n";
+        assert!((parse_ffmpeg_duration(long).unwrap() - 3723.5).abs() < 0.01);
+
+        // 流式输入常见 N/A
+        assert!(parse_ffmpeg_duration("  Duration: N/A, start: 0.000000, bitrate: 128 kb/s\n").is_none());
+        // 没有 Duration 行
+        assert!(parse_ffmpeg_duration("Stream #0:0: Audio: ape\n").is_none());
+        // 0 秒文件不算有效时长
+        assert!(parse_ffmpeg_duration("  Duration: 00:00:00.00, start: 0.0\n").is_none());
+    }
 
     /// 只有「http(s) 地址 + 记着插件出处」的条目才需要回插件重解析。
     #[test]

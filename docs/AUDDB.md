@@ -101,13 +101,17 @@ ok   mode=0 CUE 拆成 3 轨 / 三轨 1.0 / 位置推进 / 播第一轨 / 轨内
 本轮改成本机 ffmpeg 兜底，代价是首次播放要转码一次：
 
 - `FFMPEG_EXTS` 里加了 `wv`（`ape` 本来就在）。命中这些扩展名时**不再白试一次 ddb**，直接交给 ffmpeg。
-- `open_range_with_fallback()`：symphonia 能解就按原文件裁区间；解不了就先把**整个文件**转成 PCM WAV
-  缓存一份，再在 wav 上 `SymSource::open_range(start, end)`。
+- `open_range_with_fallback()`：symphonia 能解就按原文件裁区间；解不了就先把**整个文件**转成无损 FLAC
+  缓存一份，再在 flac 上 `SymSource::open_range(start, end)`。
   没有在 ffmpeg 上直接 `-ss/-t`：那会给每条 CUE 轨各生成一份整轨缓存（20 轨专辑就是 20 份），
-  而且 fast-seek 会把切点落到帧边界上；wav 上 seek 是采样精确的，一份缓存服务整张专辑。
+  而且 fast-seek 会把切点落到帧边界上；flac 上 seek 是采样精确的，一份缓存服务整张专辑。
+  缓存从 PCM WAV 换成 FLAC 是因为**一次 APE 实测**：flac L5 4.2s / 27.8MB，wav 4.0s / 43.5MB，
+  时间几乎一样，体积小 36%；`-compression_level 0` 不会更快（4.2s）反而更大（29.6MB），所以保持默认。
 - `engine::media_duration_any()`：CUE 最后一轨没有"下一轨起点"当终点，只能取文件总时长；
-  ape/wv 上 symphonia 探不到时长，这里用转码后的 wav 头再探一次。否则最后一轨会把**整张专辑**
-  的长度当成自己的（3 秒专辑里最后一轨显示 3.0 秒而不是 1.0 秒）。
+  ape/wv 上 symphonia 探不到时长，这里**先读 ffmpeg 打印的 `Duration:` 头**（`ffmpeg -i`，0.14s），
+  读不出才转码读头。之前是"整盘转码后读 wav 头"，一张 4 分半的 APE 要 4 秒多，
+  `playlist-add` 会把 IPC 的 3 秒超时顶穿（`os error 10060`）。
+  否则最后一轨会把**整张专辑**的长度当成自己的（3 秒专辑里最后一轨显示 3.0 秒而不是 1.0 秒）。
 
 验收里加了 `.wv` 一节（`verify_auddb.sh` 31 项）：三轨时长都是 1.0、第 3 轨从 2.0 秒按区间起播、
 ddb 开/关两条路径都走通。
@@ -144,20 +148,30 @@ Windows 真机验收：3 秒 3 轨 / 10 秒 5 轨连续 CUE，日志里只有一
 28MB / 4:18），自造 CUE 切成 60s / 60s / 138.333s 三轨：
 
 - `format` 显示 `APE · FFmpeg`——走转码路径，不是 ddb；首次把 258 秒立体声转成
-  45,570,312 B 的 PCM WAV（`%TEMP%\audacious-rs-ffmpeg\*.wav`，约 5 秒），之后同一文件命中缓存。
+  29,098,218 B 的无损 FLAC（`%TEMP%\audacious-rs-ffmpeg\*.flac`，4.5 秒），之后同一文件命中缓存
+  （再起播 0.34s）。转码前先写 `<key>.flac.part`，成功后原子改名，被杀/崩溃只会留一个垃圾 `.part`。
+- `playlist-add` 0.40s：时长直接读 `ffmpeg -i` 打印的 `Duration: 00:04:18.33`（0.14s），不整盘转码。
 - 播放只有一次 `play #0`，然后 `衔接下一轨到同一个 sink @60.000s` → `链上换段：第 1 段`、
   `@120.000s` → `第 2 段`，曲名/艺人逐轨跟随；末轨 138.333s 播完 `stopped`。
-- 轨内 seek（这条路径不是 ddb，靠 `SymSource::try_seek` 做 symphonia 精确跳转）：第 1 轨
-  `seek 55` → 56.6s，4 秒后接第 2 轨；第 2 轨同样；末轨 `seek 130` → 132.1s → 138.333s 收口。
-- 列表三轨 01:00 / 01:00 / 02:18，末轨时长来自转码后 wav 头，不再退化成整张专辑。
+- 轨内 seek（这条路径不是 ddb，`Sink::try_seek` 跳完 `get_pos()` 的基准会乱，
+  UI 会从跳转点继续往下淌原进度）：现在和 ddb 一样**重开 sink**，新源在段内 `target` 处起播，
+  `ddb_pos_base = target`。实测 `seek 20` → 21.1s、`seek 55` → 59.6s 接第 2 轨、
+  `seek 136`（末轨）→ 138.33s 收口 `stopped`，位置不再漂。
+- 列表三轨 01:00 / 01:00 / 02:18，末轨时长来自 `ffmpeg -i` 的 `Duration:` 头，不再退化成整张专辑。
 
-这一轮顺手修掉两个坑：
+这一轮顺手修掉四个坑：
 
 - **时长探测会把整张 APE 当 MP3 扫**：`auddb::media_duration` 对 ape 交了 symphonia，内置 mp3
   解复用器会逐帧跳过「垃圾」，28MB 文件刷出 5,465 行 warn，`playlist-add` 卡 0.35 秒（IPC 有超时风险）。
   现在 `auddb` 先按扩展名白名单判断（flac/mp3/wav/ogg/opus/m4a/aac/caf 才给 symphonia），
-  ape/wv 直接判否、交给 ffmpeg 转码后的 wav 头；同样一次 `playlist-add` 从 5,465 行、0.35s
+  ape/wv 直接判否、交给 `ffmpeg -i` 读头；同样一次 `playlist-add` 从 5,465 行、0.35s
   降到 5 行、0.07s。
+- **`.part` 后缀会让 flac muxer 初始化失败**：写临时文件时 ffmpeg 按扩展名猜容器，
+  `.flac.part` 猜不出来，报 `Error initializing the muxer ... Invalid argument`（exit -22）。
+  必须显式 `-f flac`，不然后台多线程一重试就"转码失败"连环刷。
+- **多条线程同时要同一份缓存会互踩**：起播、兜底重试、时长兜底都可能同时进 `transcode()`，
+  两个 ffmpeg 往同一个文件写会互相截断、还可能留下半截 flac 被当成"转好了"。
+  现在按缓存 key 一把 `Mutex`，进锁后二次查缓存，只有一个真正转。
 - **`ffmpeg.disabled` 会静默关掉整个 ffmpeg 兜底**：设置页点「卸载」会在程序目录写这个 8 字节标记，
   之后 `ffmpeg_path()` 一律返回 None，`.ape/.wv` 全部报「没有找到 ffmpeg」。换机器/排查时先看
   程序目录里有没有它，删掉即可恢复。
