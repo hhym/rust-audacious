@@ -5,7 +5,7 @@ FFmpeg 解码插件
   播放器自带的 symphonia 只认 MP3 / FLAC / Ogg / Opus / WAV / M4A / AAC / MKV。
   APE、WMA、DSD(dsf/dff)、AC3、DTS、TAK、TTA、WV、AMR、MPC、SPX、AU、CAF、
   XM/MOD/S3M/IT 这类格式，交给这里的 ffmpeg.exe 解码：程序会自动把源文件
-  转成 PCM WAV 缓存再播放，进度、频谱、切歌、EQ 全照旧。
+  转成无损 FLAC 缓存再播放，进度、频谱、切歌、EQ 全照旧。
 
 用法
   什么都不用做：ffmpeg.exe 放在本目录（ffmpeg\ffmpeg.exe）即自动生效。

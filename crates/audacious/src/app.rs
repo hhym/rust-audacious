@@ -813,12 +813,18 @@ impl App {
             self.toast(self.t("正在扫描目录…", "Scanning folders…").to_string());
             return;
         }
-        let added = {
+        let (added, new_paths) = {
             let Ok(mut pl) = self.shared.playlist.lock() else {
                 return;
             };
-            ipc_server::add_paths(&mut pl, paths)
+            let before = pl.len();
+            let added = ipc_server::add_paths(&mut pl, paths);
+            let new_paths = (before..pl.len())
+                .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
+                .collect::<Vec<_>>();
+            (added, new_paths)
         };
+        crate::engine::warm_transcode_start(new_paths);
         self.shared.send(Cmd::Refresh);
         if added > 0 {
             self.toast(format!("已添加 {added} 首"));
@@ -841,16 +847,24 @@ impl App {
         self.dir_scan_stop = None;
         self.dir_scan_at = None;
         let count = files.len();
-        let added = {
+        let (added, new_paths) = {
             let Ok(mut pl) = self.shared.playlist.lock() else {
                 return;
             };
             let before = pl.len();
             for f in &files {
-                pl.add_path(f);
+                if crate::ipc_server::is_cue(f) {
+                    crate::ipc_server::add_cue(&mut pl, f);
+                } else {
+                    pl.add_path(f);
+                }
             }
-            pl.len().saturating_sub(before)
+            let new_paths = (before..pl.len())
+                .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
+                .collect::<Vec<_>>();
+            (pl.len().saturating_sub(before), new_paths)
         };
+        crate::engine::warm_transcode_start(new_paths);
         self.shared.send(Cmd::Refresh);
         if added > 0 {
             self.toast(format!(
@@ -1335,6 +1349,23 @@ impl App {
                         .small()
                         .color(p.dim),
                     );
+                    // 加列表后后台在给 ape/wv 转 FLAC 缓存：底栏说一声，别让用户以为卡住
+                    let (warming, wdone, wtotal, wname) = crate::engine::warm_transcode_state();
+                    if warming {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}/{} {}",
+                                self.t("转码缓存", "Caching"),
+                                wdone,
+                                wtotal,
+                                wname
+                            ))
+                            .small()
+                            .color(p.dim),
+                        );
+                        ctx.request_repaint_after(std::time::Duration::from_millis(400));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
                         let port = if self.port > 0 {
@@ -2540,6 +2571,33 @@ impl App {
                     .color(p.dim),
                 );
 
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (files, bytes) = crate::engine::transcode_cache_stats();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} {} · {:.1} MB",
+                            self.t("转码缓存", "Transcode cache"),
+                            files,
+                            self.t("个文件", "files"),
+                            bytes as f64 / 1_048_576.0
+                        ))
+                        .small()
+                        .color(p.dim),
+                    );
+                    if ui
+                        .small_button(self.t("清理", "Clear"))
+                        .on_hover_text(self.t(
+                            "删掉 %TEMP% 里转好的 FLAC，下次播放会重新转",
+                            "Delete cached FLAC files; they get re-created on next play",
+                        ))
+                        .clicked()
+                    {
+                        let n = crate::engine::clear_transcode_cache();
+                        self.toast = Some((format!("已清理 {n} 个转码缓存"), Instant::now()));
+                    }
+                });
+
                 ui.separator();
                 ui.label(
                     RichText::new(format!(
@@ -2741,6 +2799,7 @@ impl App {
             format,
             plugin: None,
             item: None,
+            range: None,
         };
         let title = entry.display_title();
         let index = match self.shared.playlist.lock() {
@@ -4334,16 +4393,30 @@ fn fit_window_height(ctx: &egui::Context, want: f32) -> f32 {
 }
 
 fn column_widths(total: f32) -> [f32; 6] {
+    // 序号 48 + 时长 66 + 格式 84 + 右侧留白 16
     let fixed = 48.0 + 66.0 + 84.0 + 16.0;
-    let flexible = (total - fixed).max(300.0);
-    [
-        48.0,
-        (flexible * 0.50).max(160.0),
-        (flexible * 0.25).max(90.0),
-        (flexible * 0.25).max(90.0),
-        66.0,
-        84.0,
-    ]
+    let flexible = (total - fixed).max(120.0);
+    // 标题/艺人/专辑的"最小宽度"加起来是 340；容器比这还窄时按比例缩，
+    // 否则三列的 min 会把总宽顶出容器 —— 窗口拖窄后「时长/格式」被挤出可视区，
+    // 表头底色也只铺到一半，看起来就是右侧一条空白/黑边。
+    let (mut w1, mut w2, mut w3) = if flexible >= 340.0 {
+        (
+            (flexible * 0.50).max(160.0),
+            (flexible * 0.25).max(90.0),
+            (flexible * 0.25).max(90.0),
+        )
+    } else {
+        (flexible * 0.5, flexible * 0.25, flexible * 0.25)
+    };
+    // 落到 min 之后仍可能超出（例如 flexible=350 时 175+90+90=355），再按比例压回
+    let sum = w1 + w2 + w3;
+    if sum > flexible {
+        let k = flexible / sum;
+        w1 *= k;
+        w2 *= k;
+        w3 *= k;
+    }
+    [48.0, w1, w2, w3, 66.0, 84.0]
 }
 
 fn paint_spectrum(painter: &egui::Painter, rect: egui::Rect, spectrum: &[f32], p: &Palette) {
@@ -4407,6 +4480,7 @@ fn remote_entry(item: &serde_json::Value, url: &str, plugin: Option<&str>) -> au
         // 记下来源：地址过期后靠这两个字段回插件重新解析
         plugin: plugin.map(|s| s.to_string()),
         item: Some(item.clone()),
+        range: None,
     }
 }
 
@@ -6720,6 +6794,7 @@ impl App {
                         format: "电台流".into(),
                         plugin: Some(crate::stream::RADIO_PLUGIN.to_string()),
                         item: None,
+                        range: None,
                     }),
                 }),
                 Err(_) => None,

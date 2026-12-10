@@ -28,6 +28,25 @@ pub struct Entry {
     /// 在线曲目的原始条目（插件给的 title/id/artist 等），用于重新解析。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<serde_json::Value>,
+    /// CUE 分轨区间。整文件播放为 None。
+    ///
+    /// `serde` 给了默认值，所以老版本存下来的列表文件仍然读得进来。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<Range>,
+}
+
+/// 一首曲目在音频文件里占的区间，单位秒，`[start, end)`。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Range {
+    pub start: f64,
+    /// 到文件尾就是 None。
+    pub end: Option<f64>,
+}
+
+impl Range {
+    pub fn length(&self) -> Option<f64> {
+        self.end.map(|e| (e - self.start).max(0.0))
+    }
 }
 
 impl Entry {
@@ -43,6 +62,27 @@ impl Entry {
             format: meta.format,
             plugin: None,
             item: None,
+            range: None,
+        }
+    }
+
+    /// CUE 拆出来的一轨：音频文件 + 区间 + 标题/艺术家。
+    ///
+    /// 时长优先按区间算（`[start, end)`），因为同一个音频文件被切成 N 轨后，
+    /// 整文件时长对每一轨都是错的——列表里显示 43:00 的"一首歌"就是这么来的。
+    pub fn from_range(path: &Path, start: f64, end: Option<f64>, title: &str, artist: &str) -> Self {
+        let meta = tags::read(path);
+        let range = Range { start, end };
+        Entry {
+            path: path.to_path_buf(),
+            title: if title.trim().is_empty() { meta.title } else { title.to_string() },
+            artist: if artist.trim().is_empty() { meta.artist } else { artist.to_string() },
+            album: meta.album,
+            length: range.length().or(meta.length),
+            format: meta.format,
+            plugin: None,
+            item: None,
+            range: Some(range),
         }
     }
 
@@ -175,6 +215,25 @@ impl Playlist {
             return i;
         }
         self.add(Entry::from_path(path))
+    }
+
+    /// 追加一条 CUE 分轨；同一 `(path, start)` 已在列表里就复用原索引。
+    pub fn add_range(
+        &mut self,
+        path: &Path,
+        start: f64,
+        end: Option<f64>,
+        title: &str,
+        artist: &str,
+    ) -> usize {
+        if let Some(i) = self.entries.iter().position(|e| {
+            e.path == path
+                && e.range.map(|r| (r.start - start).abs() < 0.001).unwrap_or(false)
+                && path.exists()
+        }) {
+            return i;
+        }
+        self.add(Entry::from_range(path, start, end, title, artist))
     }
 
     /// 插入到指定位置。

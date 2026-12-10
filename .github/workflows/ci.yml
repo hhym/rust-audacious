@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: 编译 + 单元测试
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装系统依赖（egui/wayland/alsa/openssl）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libasound2-dev \
+            libudev-dev libxkbcommon-dev libwayland-dev libx11-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo build（整工作区）
+        run: cargo build --release --workspace
+
+      - name: 单元测试
+        run: |
+          cargo test --release -p auddb
+          cargo test --release -p ddb-engine
+          cargo test --release -p audacious-rs
+
+  verify:
+    name: verify_auddb.sh 端到端
+    # 脚本要真播音频：GitHub runner 没有声卡，只靠 Xvfb 也未必能推进时钟，
+    # 所以这一项不阻塞合并，失败时看日志人工判断。
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装系统依赖 + xvfb + ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libasound2-dev \
+            libudev-dev libxkbcommon-dev libwayland-dev libx11-dev libdbus-1-dev \
+            xvfb ffmpeg python3
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 编译播放器与 audtool
+        run: cargo build --release -p audacious-rs -p audtool
+
+      - name: 跑端到端脚本
+        run: bash scripts/verify_auddb.sh
+        env:
+          AUDACIOUS_FFMPEG: /usr/bin/ffmpeg
+
+      - name: 失败时贴日志
+        if: failure()
+        run: |
+          for f in /tmp/audacious-verify-*/*.log; do
+            [ -f "$f" ] && { echo "=== $f ==="; tail -n 60 "$f"; }
+          done
