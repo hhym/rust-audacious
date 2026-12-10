@@ -66,47 +66,71 @@ pub fn media_duration(path: &Path) -> Option<f64> {
     open_decoder(&track).ok().and_then(|d| d.duration())
 }
 
+/// 没写 `FILE` 时的兜底：按 CUE 同名音频猜扩展名（CUE + 同名 flac/wav 是最常见的发片方式）。
+fn same_stem_audio(cue: &Path, dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let stem = cue.file_stem().map(|s| s.to_os_string()).unwrap_or_default();
+    for ext in ["wav", "flac", "ape", "wv", "mp3", "ogg", "m4a"] {
+        let cand = dir.join(&stem).with_extension(ext);
+        if cand.exists() {
+            return Ok(cand);
+        }
+    }
+    anyhow::bail!("CUE 没写 FILE，且同目录下找不到同名音频：{}", cue.display())
+}
+
 /// 解析一个 `.cue`，给出可直接放进播放列表的 N 条区间。
 ///
-/// 两个容易错的地方都在这里收口：
+/// 三个容易错的地方都在这里收口：
 ///   - `FILE` 行是相对 CUE 所在目录的，不是相对当前工作目录；
-///   - 没写 `FILE` 时按同名音频猜扩展名（CUE+同名 flac/wav 是最常见的一种发片方式）。
+///   - 没写 `FILE` 时按同名音频猜扩展名；
+///   - 多文件 CUE（一个 `FILE` 跟一组 TRACK）里，每轨的 `INDEX 01` 是相对**它自己那个文件**
+///     的时间轴，所以终点只在“下一轨还在同一个文件”时才取下一轨起点，跨文件时按本文件
+///     总时长收口——否则跨文件那轨的时长会算成负数或者整张专辑的长度。
 pub fn cue_tracks(cue: &Path) -> anyhow::Result<Vec<CueTrack>> {
     let sheet = ddb_engine::cue::load(cue)?;
     if sheet.tracks.is_empty() {
         anyhow::bail!("CUE 里没有 TRACK 行：{}", cue.display());
     }
     let dir = cue.parent().unwrap_or_else(|| Path::new("."));
-    let audio = match sheet.file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(f) => dir.join(f),
-        None => {
-            let stem = cue.file_stem().map(|s| s.to_os_string()).unwrap_or_default();
-            let mut found = None;
-            for ext in ["wav", "flac", "ape", "wv", "mp3", "ogg", "m4a"] {
-                let cand = dir.join(&stem).with_extension(ext);
-                if cand.exists() {
-                    found = Some(cand);
-                    break;
-                }
-            }
-            found.ok_or_else(|| anyhow::anyhow!("CUE 没写 FILE，且同目录下找不到同名音频：{}", cue.display()))?
-        }
-    };
-    if !audio.exists() {
-        anyhow::bail!("CUE 指向的音频不存在：{}", audio.display());
-    }
-
     let album_artist = sheet.performer.clone().unwrap_or_default();
-    let total = media_duration(&audio);
+
+    // 同一个文件可能承载好多轨，时长只探一次（探时长要开一次解码器，别每轨都开）
+    let mut dur_cache: std::collections::HashMap<std::path::PathBuf, Option<f64>> =
+        std::collections::HashMap::new();
     let mut out = Vec::with_capacity(sheet.tracks.len());
+
     for (i, t) in sheet.tracks.iter().enumerate() {
-        // 最后一轨用"文件总时长"收口，这样它的区间长度才等于真实播放长度
-        let end = sheet.tracks.get(i + 1).map(|n| n.start).or(total);
+        let name = t
+            .file
+            .as_deref()
+            .or(sheet.file.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let audio = match name {
+            Some(f) => dir.join(f),
+            None => same_stem_audio(cue, dir)?,
+        };
+        if !audio.exists() {
+            anyhow::bail!("CUE 指向的音频不存在：{}", audio.display());
+        }
+
+        let own_total = *dur_cache
+            .entry(audio.clone())
+            .or_insert_with(|| media_duration(&audio));
+
+        // 下一轨还在同一个文件里，才能拿它的起点当本轨终点
+        let next_start = sheet
+            .tracks
+            .get(i + 1)
+            .filter(|n| n.file == t.file)
+            .map(|n| n.start);
+        let end = next_start.or(own_total);
+
         out.push(CueTrack {
             number: t.number,
             title: t.title.clone().unwrap_or_default(),
             artist: t.performer.clone().unwrap_or_else(|| album_artist.clone()),
-            audio: audio.clone(),
+            audio,
             start: t.start,
             end,
         });

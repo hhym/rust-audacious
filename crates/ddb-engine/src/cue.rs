@@ -12,6 +12,8 @@ pub struct CueTrack {
     pub start: f64,
     pub title: Option<String>,
     pub performer: Option<String>,
+    /// 这一轨所属的 `FILE`（多文件 CUE 里每轨一个文件）；为空时用图级的 `file`
+    pub file: Option<String>,
 }
 
 /// 一个 CUE 文件。
@@ -25,11 +27,20 @@ pub struct CueSheet {
 }
 
 impl CueSheet {
-    /// 第 `n` 轨（1 起）的播放区间，单位秒。终点取下一轨起点，最后一轨为 `None`。
+    /// 第 `n` 轨（1 起）的播放区间，单位秒。
+    ///
+    /// 终点取下一轨起点，但**只有下一轨还在同一个音频文件里**时才成立：
+    /// 多文件 CUE（每轨一个 FILE）里，下一轨的 `INDEX 01` 是相对它自己那个文件的时间轴，
+    /// 拿它当本轨终点会把时长算成负数或整张专辑的长度。跨文件时终点交给调用方
+    /// （按该文件的总时长收口），这里返回 `None`。
     pub fn range_of(&self, n: u32) -> Option<(f64, Option<f64>)> {
         let idx = self.tracks.iter().position(|t| t.number == n)?;
         let start = self.tracks[idx].start;
-        let end = self.tracks.get(idx + 1).map(|t| t.start);
+        let same_file = |a: &CueTrack, b: &CueTrack| a.file == b.file;
+        let end = match self.tracks.get(idx + 1) {
+            Some(next) if same_file(&self.tracks[idx], next) => Some(next.start),
+            _ => None,
+        };
         Some((start, end))
     }
 
@@ -76,6 +87,8 @@ pub fn parse(text: &str) -> CueSheet {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sheet = CueSheet::default();
     let mut cur: Option<CueTrack> = None;
+    // 当前 FILE 行（多文件 CUE 时每轨各归各的文件）
+    let mut cur_file: Option<String> = None;
     // 只有 INDEX 01 是真正的音轨起点；INDEX 00 是 pre-gap。
     let mut last_index_is_one = false;
 
@@ -98,7 +111,11 @@ pub fn parse(text: &str) -> CueSheet {
                     rest.split_whitespace().next().unwrap_or("").to_string()
                 };
                 if !name.is_empty() {
-                    sheet.file = Some(name);
+                    // 图级 file 只记第一个，兼容老的单文件逻辑
+                    if sheet.file.is_none() {
+                        sheet.file = Some(name.clone());
+                    }
+                    cur_file = Some(name);
                 }
             }
             "TRACK" => {
@@ -106,7 +123,13 @@ pub fn parse(text: &str) -> CueSheet {
                     sheet.tracks.push(t);
                 }
                 let number = rest.split_whitespace().next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
-                cur = Some(CueTrack { number, start: 0.0, title: None, performer: None });
+                cur = Some(CueTrack {
+                    number,
+                    start: 0.0,
+                    title: None,
+                    performer: None,
+                    file: cur_file.clone(),
+                });
                 last_index_is_one = false;
             }
             "TITLE" => {
@@ -143,8 +166,18 @@ pub fn parse(text: &str) -> CueSheet {
     if let Some(t) = cur.take() {
         sheet.tracks.push(t);
     }
-    // 按起点排序，避免 CUE 里轨道顺序与时间顺序不一致
-    sheet.tracks.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    // 按起点排序，避免 CUE 里轨道顺序与时间顺序不一致。
+    // 多文件时只能**在同一个 FILE 内部**排：每个文件是一条独立的时间轴，
+    // 跨文件混排会得到 0,0,10 这种顺序，轨道号和区间全乱。
+    let mut i = 0;
+    while i < sheet.tracks.len() {
+        let mut j = i + 1;
+        while j < sheet.tracks.len() && sheet.tracks[j].file == sheet.tracks[i].file {
+            j += 1;
+        }
+        sheet.tracks[i..j].sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        i = j;
+    }
     sheet
 }
 
@@ -204,6 +237,23 @@ FILE "album.flac" WAVE
         assert_eq!(clean.tracks[1].start, 1.0);
         // 第二轨没有自己的 PERFORMER，得靠专辑级继承
         assert!(clean.tracks[1].performer.is_none());
+    }
+
+    /// 多文件 CUE：每轨一个 FILE，INDEX 01 是各自文件内的时间。
+    #[test]
+    fn multi_file_cue_keeps_file_per_track() {
+        const MULTI: &str = "FILE \"cd1.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:10:00\nFILE \"cd2.flac\" WAVE\n  TRACK 03 AUDIO\n    TITLE \"Three\"\n    INDEX 01 00:00:00\n";
+        let s = parse(MULTI);
+        assert_eq!(s.tracks.len(), 3);
+        assert_eq!(s.file.as_deref(), Some("cd1.flac"));
+        assert_eq!(s.tracks[0].file.as_deref(), Some("cd1.flac"));
+        assert_eq!(s.tracks[1].file.as_deref(), Some("cd1.flac"));
+        assert_eq!(s.tracks[2].file.as_deref(), Some("cd2.flac"));
+        // 同文件内：终点=下一轨起点
+        assert_eq!(s.range_of(1), Some((0.0, Some(10.0))));
+        // 跨文件：下一轨的 INDEX 01 属于另一个文件的时间轴，不能当本轨终点
+        assert_eq!(s.range_of(2), Some((10.0, None)));
+        assert_eq!(s.range_of(3), Some((0.0, None)));
     }
 
     #[test]

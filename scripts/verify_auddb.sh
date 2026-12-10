@@ -154,13 +154,70 @@ p = float(sys.argv[1])
 sys.exit(0 if 0.15 < p < 0.75 else 1)
 PYIN
 
-  # 1 秒的轨道放完必须自动进下一轨
-  sleep 1.0
-  C=$(info); t2=$(echo "$C" | field title); idx2=$(echo "$C" | field index)
+  # 1 秒的轨道放完必须自动进下一轨。
+  # 从第一轨头重播 + 小步轮询：每次 audtool 调用本身要几百毫秒，
+  # 只睡一个固定时长会越过第二轨（机器慢的时候必然踩到）。
+  "$TOOL" playlist-play 1 >/dev/null 2>&1
+  t2=""; idx2=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.2
+    C=$(info); t2=$(echo "$C" | field title); idx2=$(echo "$C" | field index)
+    [ "$t2" != "第一段" ] && break
+  done
   [ "$t2" = "第二段" ] && ok "mode=$mode 第一轨放完自动进第二轨（index=$idx2）" || bad "mode=$mode 没自动推进（$t2）"
 
   stop_app
 done
+
+# ---- 多 FILE 的 CUE：每轨一个音频，INDEX 01 各按各的文件时间轴 ----
+# 造法和真实发片一样：两个文件分别 1s+1s / 2s，CUE 里两个 FILE 段。
+python3 - "$WORK" <<'PYMF'
+import struct, math, sys, os
+work = sys.argv[1]; sr = 44100
+def wav(name, segs):
+    data = b''
+    for f, d in segs:
+        n = int(sr * d)
+        data += b''.join(struct.pack('<h', int(math.sin(2*math.pi*f*i/sr)*20000)) * 2 for i in range(n))
+    open(os.path.join(work, name), 'wb').write(
+        b'RIFF' + struct.pack('<I', 36 + len(data)) + b'WAVEfmt ' +
+        struct.pack('<IHHIIHH', 16, 1, 2, sr, sr*4, 4, 16) + b'data' +
+        struct.pack('<I', len(data)) + data)
+wav('mf1.wav', [(440, 1.0), (660, 1.0)])
+wav('mf2.wav', [(880, 2.0)])
+open(os.path.join(work, 'multi.cue'), 'w').write(
+    'FILE "mf1.wav" WAVE\n'
+    '  TRACK 01 AUDIO\n    TITLE "MF-A1"\n    INDEX 01 00:00:00\n'
+    '  TRACK 02 AUDIO\n    TITLE "MF-A2"\n    INDEX 01 00:01:00\n'
+    'FILE "mf2.wav" WAVE\n'
+    '  TRACK 03 AUDIO\n    TITLE "MF-B1"\n    INDEX 01 00:00:00\n')
+PYMF
+
+start_app 1 "multifile"
+"$TOOL" playlist-clear >/dev/null 2>&1
+added=$("$TOOL" playlist-add "$WORK/multi.cue" 2>/dev/null | tr -d '\r')
+cnt=$("$TOOL" playlist-count 2>/dev/null | tr -d '\r')
+[ "$added" = "3" ] && [ "$cnt" = "3" ] && ok "mode=1 多 FILE CUE 拆成 3 轨（count=$cnt）" || bad "mode=1 多 FILE CUE 拆轨数不对（add=$added count=$cnt）"
+
+l1=$("$TOOL" playlist-song 1 2>/dev/null | field length)
+l2=$("$TOOL" playlist-song 2 2>/dev/null | field length)
+l3=$("$TOOL" playlist-song 3 2>/dev/null | field length)
+p3=$("$TOOL" playlist-song 3 2>/dev/null | field path)
+python3 - "$l1" "$l2" "$l3" "$p3" <<'PYLEN' && ok "mode=1 多 FILE 三轨 1.0/1.0/2.0，第三轨指向 mf2（$l1/$l2/$l3）" || bad "mode=1 多 FILE 时长或路径不对（$l1/$l2/$l3 $p3）"
+import sys
+l1, l2, l3, p3 = float(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+ok = abs(l1-1.0) < 0.02 and abs(l2-1.0) < 0.02 and abs(l3-2.0) < 0.02 and p3.endswith('mf2.wav')
+sys.exit(0 if ok else 1)
+PYLEN
+
+"$TOOL" playlist-play 3 >/dev/null 2>&1
+sleep 0.6
+p=$(info | field position)
+python3 - "$p" <<'PYMU' && ok "mode=1 多 FILE 第三轨能播（位置 ${p}s）" || bad "mode=1 多 FILE 第三轨不推进（${p}s）"
+import sys
+sys.exit(0 if float(sys.argv[1]) > 0.05 else 1)
+PYMU
+stop_app
 
 echo "== 结果：$PASS 通过，$FAIL 失败 =="
 [ "$FAIL" -eq 0 ]
