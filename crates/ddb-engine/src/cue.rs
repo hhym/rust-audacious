@@ -12,6 +12,10 @@ pub struct CueTrack {
     pub start: f64,
     pub title: Option<String>,
     pub performer: Option<String>,
+    /// INDEX 00 的位置（pre-gap 起点），单位秒。CD 语义里 pre-gap 属于**下一轨**，
+    /// 也就是上一轨应该在 pre-gap 起点就停。绝大多数发片 pre-gap 是静音，
+    /// 不处理只是多放几百毫秒静音，但有些厂牌会用它放上一轨的尾音。
+    pub pregap: Option<f64>,
     /// 这一轨所属的 `FILE`（多文件 CUE 里每轨一个文件）；为空时用图级的 `file`
     pub file: Option<String>,
 }
@@ -38,7 +42,8 @@ impl CueSheet {
         let start = self.tracks[idx].start;
         let same_file = |a: &CueTrack, b: &CueTrack| a.file == b.file;
         let end = match self.tracks.get(idx + 1) {
-            Some(next) if same_file(&self.tracks[idx], next) => Some(next.start),
+            // pre-gap 属于下一轨，本轨到 pre-gap 起点就该停
+            Some(next) if same_file(&self.tracks[idx], next) => Some(next.pregap.unwrap_or(next.start)),
             _ => None,
         };
         Some((start, end))
@@ -128,6 +133,7 @@ pub fn parse(text: &str) -> CueSheet {
                     start: 0.0,
                     title: None,
                     performer: None,
+                    pregap: None,
                     file: cur_file.clone(),
                 });
                 last_index_is_one = false;
@@ -154,9 +160,12 @@ pub fn parse(text: &str) -> CueSheet {
                     if num == 1 {
                         t.start = time;
                         last_index_is_one = true;
-                    } else if num == 0 && !last_index_is_one {
-                        // 没有 INDEX 01 时退化为 INDEX 00
-                        t.start = t.start.max(time);
+                    } else if num == 0 {
+                        t.pregap = Some(time);
+                        if !last_index_is_one {
+                            // 没有 INDEX 01 时退化为 INDEX 00（有的整轨 CUE 就这么写）
+                            t.start = t.start.max(time);
+                        }
                     }
                 }
             }
@@ -259,9 +268,21 @@ FILE "album.flac" WAVE
     #[test]
     fn range_uses_next_track_start() {
         let s = parse(SAMPLE);
-        assert_eq!(s.range_of(1), Some((0.0, Some(60.0))));
+        // TRACK 02 写了 INDEX 00 00:59:50（pre-gap 属于下一轨），
+        // 所以第一轨到 59:50 就结束，不再吃掉这 0.67 秒
+        assert_eq!(s.range_of(1), Some((0.0, Some(59.0 + 50.0 / 75.0))));
         assert_eq!(s.range_of(2), Some((60.0, Some(90.0 + 37.0 / 75.0))));
         assert_eq!(s.range_of(3), Some((90.0 + 37.0 / 75.0, None)));
         assert_eq!(s.range_of(9), None);
+    }
+
+    /// 没写 INDEX 00 的轨：上一轨照旧在下一轨 INDEX 01 处收口。
+    #[test]
+    fn no_pregap_falls_back_to_next_start() {
+        let s = parse(SAMPLE);
+        // TRACK 03 没有 INDEX 00 → TRACK 02 的终点就是 03 的 INDEX 01
+        assert!(s.tracks[2].pregap.is_none());
+        assert!((s.tracks[1].pregap.unwrap() - (59.0 + 50.0 / 75.0)).abs() < 1e-9);
+        assert_eq!(s.range_of(2), Some((60.0, Some(90.0 + 37.0 / 75.0))));
     }
 }

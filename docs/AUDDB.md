@@ -35,7 +35,7 @@ ddb-rs 那边已经做完了 symphonia/ffmpeg 都不负责的几件事：
 
 一张 `.cue` 进列表要变成 N 首独立的歌，改了三层：
 
-1. **`auddb::cue_tracks`**：解析 CUE，把 `FILE` 行按 **CUE 所在目录** 解析成绝对路径（不是当前工作目录），没写 `FILE` 时按同名音频猜扩展名；每轨给出 `(start, end)`；终点只在「下一轨还在同一个 `FILE` 里」时取下一轨起点，跨文件/最后一轨用该文件 `media_duration()` 探到的总时长收口。多文件 CUE（一个 `FILE` 跟一组 TRACK，DVD/整轨专辑常见）因此每轨都对着自己那个音频，`INDEX 01` 各按各的时间轴解释。
+1. **`auddb::cue_tracks`**：解析 CUE，把 `FILE` 行按 **CUE 所在目录** 解析成绝对路径（不是当前工作目录），没写 `FILE` 时按同名音频猜扩展名；每轨给出 `(start, end)`；终点只在「下一轨还在同一个 `FILE` 里」时取下一轨的 `INDEX 00`（有则用 pre-gap，无则用 `INDEX 01`），跨文件/最后一轨用该文件 `media_duration()` 探到的总时长收口。多文件 CUE（一个 `FILE` 跟一组 TRACK，DVD/整轨专辑常见）因此每轨都对着自己那个音频，`INDEX 01` 各按各的时间轴解释。
 2. **`audcore::Entry`** 加了 `range: Option<Range>`（`serde` 带默认值，老列表文件照读），`length` 取 `end-start` 而不是整文件时长；`Playlist::add_range` 按 `(path, start)` 去重。
 3. **引擎**：`start()` 把区间传给 `try_device_start_at(path, seek, range)`；ddb 走 `DdbSource::open_range`，symphonia 走新增的 `SymSource::open_range`（跳到起点 + **样本计数卡终点**）；`seek` 重开时把 `ddb_range` 一起带上，否则一跳转就退回整文件。
 
@@ -100,5 +100,5 @@ ok   mode=0 CUE 拆成 3 轨 / 三轨 1.0 / 位置推进 / 播第一轨 / 轨内
 - **`.ape` / `.wv` 在 Windows 上仍拿不到**：ddb-rs 的 Windows 侧只走 Rust 解码，C 插件 ABI 那条路没打通。
 - **依赖已 vendored**：`ddb-abi`、`ddb-engine` 已放进本仓库 `crates/` 下，`crates/auddb` 依赖 `../ddb-abi`、`../ddb-engine`，clone 后直接可编；`ddb-host`（C 插件 ABI 那套）没有引入，`open_decoder` 由 auddb 自带 20 行实现。
 - **真机出声没验**：这台机器没声卡，只验到"解码 + 时间轴 + 分轨行为"，没验"输出到喇叭"。
-- **CUE 的 `INDEX 00` pre-gap 没处理**：ddb-rs 的 `cue.rs` 只认 `INDEX 01` 当起点，pre-gap 归前一轨。真实发片里 pre-gap 常用来放上一轨的尾音，这一块需要单独对齐。
+- **CUE 的 `INDEX 00` pre-gap 已按 CD 语义处理**：`INDEX 01` 仍是音轨起点，`INDEX 00` 记成 `CueTrack.pregap`，上一轨的终点取下一轨的 pre-gap 起点（没有再退到 `INDEX 01`）。pre-gap 这段音频本身不单独成轨——它属于下一轨但通常是静音，丢掉即可；残留在上一轨尾部的反而是错的。
 - **多 FILE 的 CUE 已支持**（`CueTrack.file` 记每轨所属 `FILE`，图级 `file` 只保留第一个做兼容；同文件内才按下一轨起点收口，跨文件按本文件总时长）。仍有的小限制：跨文件那轨的终点只能取整文件时长，若某文件**尾部还有未写的静音或下一段的脏数据**，会长出一点尾巴；CUE 里所有 `FILE` 必须是 CUE 同目录的相对路径。

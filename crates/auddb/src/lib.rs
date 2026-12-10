@@ -118,12 +118,13 @@ pub fn cue_tracks(cue: &Path) -> anyhow::Result<Vec<CueTrack>> {
             .entry(audio.clone())
             .or_insert_with(|| media_duration(&audio));
 
-        // 下一轨还在同一个文件里，才能拿它的起点当本轨终点
+        // 下一轨还在同一个文件里，才能拿它的位置当本轨终点。
+        // 有 INDEX 00 就用 pre-gap 起点（CD 语义里 pre-gap 归下一轨），否则用 INDEX 01。
         let next_start = sheet
             .tracks
             .get(i + 1)
             .filter(|n| n.file == t.file)
-            .map(|n| n.start);
+            .map(|n| n.pregap.unwrap_or(n.start));
         let end = next_start.or(own_total);
 
         out.push(CueTrack {

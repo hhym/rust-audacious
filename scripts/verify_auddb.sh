@@ -219,5 +219,30 @@ sys.exit(0 if float(sys.argv[1]) > 0.05 else 1)
 PYMU
 stop_app
 
+# ---- INDEX 00 pre-gap：CD 语义里 pre-gap 属于下一轨 ----
+# mf1.wav 共 2 秒：TRACK 01 从 0 起，TRACK 02 写 INDEX 00 00:00:50 / INDEX 01 00:01:00。
+# 正解是第一轨到 0.667 秒就停（0:00:50 = 50/75 秒），第二轨从 1.0 秒起到文件尾 2.0（长度 1.0）。
+cat > "$WORK/pregap.cue" <<'CUE'
+FILE "mf1.wav" WAVE
+  TRACK 01 AUDIO
+    TITLE "PG-1"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "PG-2"
+    INDEX 00 00:00:50
+    INDEX 01 00:01:00
+CUE
+start_app 1 "pregap"
+"$TOOL" playlist-clear >/dev/null 2>&1
+added=$("$TOOL" playlist-add "$WORK/pregap.cue" 2>/dev/null | tr -d '\r')
+l1=$("$TOOL" playlist-song 1 2>/dev/null | field length)
+l2=$("$TOOL" playlist-song 2 2>/dev/null | field length)
+python3 - "$added" "$l1" "$l2" <<'PYPG' && ok "mode=1 pre-gap：第 1 轨 0.67s（到 INDEX 00 收口）、第 2 轨 1.0s（$l1/$l2）" || bad "mode=1 pre-gap 时长不对（add=$added $l1/$l2）"
+import sys
+added, l1, l2 = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+sys.exit(0 if added == '2' and abs(l1 - 50/75) < 0.02 and abs(l2 - 1.0) < 0.02 else 1)
+PYPG
+stop_app
+
 echo "== 结果：$PASS 通过，$FAIL 失败 =="
 [ "$FAIL" -eq 0 ]
