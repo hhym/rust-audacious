@@ -4339,16 +4339,30 @@ fn fit_window_height(ctx: &egui::Context, want: f32) -> f32 {
 }
 
 fn column_widths(total: f32) -> [f32; 6] {
+    // 序号 48 + 时长 66 + 格式 84 + 右侧留白 16
     let fixed = 48.0 + 66.0 + 84.0 + 16.0;
-    let flexible = (total - fixed).max(300.0);
-    [
-        48.0,
-        (flexible * 0.50).max(160.0),
-        (flexible * 0.25).max(90.0),
-        (flexible * 0.25).max(90.0),
-        66.0,
-        84.0,
-    ]
+    let flexible = (total - fixed).max(120.0);
+    // 标题/艺人/专辑的"最小宽度"加起来是 340；容器比这还窄时按比例缩，
+    // 否则三列的 min 会把总宽顶出容器 —— 窗口拖窄后「时长/格式」被挤出可视区，
+    // 表头底色也只铺到一半，看起来就是右侧一条空白/黑边。
+    let (mut w1, mut w2, mut w3) = if flexible >= 340.0 {
+        (
+            (flexible * 0.50).max(160.0),
+            (flexible * 0.25).max(90.0),
+            (flexible * 0.25).max(90.0),
+        )
+    } else {
+        (flexible * 0.5, flexible * 0.25, flexible * 0.25)
+    };
+    // 落到 min 之后仍可能超出（例如 flexible=350 时 175+90+90=355），再按比例压回
+    let sum = w1 + w2 + w3;
+    if sum > flexible {
+        let k = flexible / sum;
+        w1 *= k;
+        w2 *= k;
+        w3 *= k;
+    }
+    [48.0, w1, w2, w3, 66.0, 84.0]
 }
 
 fn paint_spectrum(painter: &egui::Painter, rect: egui::Rect, spectrum: &[f32], p: &Palette) {
