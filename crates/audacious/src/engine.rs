@@ -667,6 +667,9 @@ struct Engine {
     ddb_path: Option<PathBuf>,
     /// 走 ddb 时的 CUE 区间；seek 重开必须带上，否则跳转后会变成整文件从头放
     ddb_range: Option<(f64, Option<f64>)>,
+    /// ddb 源 seek 后丢旧 sink 重开，新 sink 的 get_pos 从 0 起算，
+    /// 记下重开时的轨内起点，位置显示与“是否播完”都靠它补回来。
+    ddb_pos_base: f64,
     /// 电台断流检测：位置多久没动就重连
     stream_mark: f64,
     stream_mark_at: std::time::Instant,
@@ -700,6 +703,7 @@ impl Engine {
             stream_wait_secs: 12,
             ddb_path: None,
             ddb_range: None,
+            ddb_pos_base: 0.0,
             sink: None,
             null: None,
         }
@@ -820,6 +824,7 @@ impl Engine {
         self.sink = None;
         self.null = None;
         self.ddb_path = None;
+        self.ddb_pos_base = 0.0;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -862,6 +867,7 @@ impl Engine {
         self.sink = None;
         self.null = None;
         self.ddb_path = None;
+        self.ddb_pos_base = 0.0;
         self.stream_playing = false;
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Stopped;
@@ -972,6 +978,7 @@ impl Engine {
         }
         self.null = None;
         self.ddb_path = None;
+        self.ddb_pos_base = 0.0;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -1051,6 +1058,7 @@ impl Engine {
         }
         self.null = None;
         self.ddb_path = None;
+        self.ddb_pos_base = 0.0;
         if let Ok(mut buf) = self.spectrum.lock() {
             buf.clear();
         }
@@ -1188,6 +1196,7 @@ impl Engine {
                     sink.set_volume(self.volume);
                     sink.play();
                     self.ddb_path = Some(path.to_path_buf());
+                    self.ddb_pos_base = seek.unwrap_or(0.0);
                     self.ddb_range = range;
                     return Ok((
                         sink,
@@ -1302,7 +1311,8 @@ impl Engine {
 
         let mut advance = false;
         if let Some(sink) = &self.sink {
-            let pos = sink.get_pos().as_secs_f64();
+            // ddb seek 重开的 sink 从 0 计时，加回重开起点才是轨内真实位置
+            let pos = self.ddb_pos_base + sink.get_pos().as_secs_f64();
             if let Ok(mut st) = self.state.lock() {
                 st.position = pos;
             }
