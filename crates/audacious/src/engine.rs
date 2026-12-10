@@ -671,6 +671,16 @@ struct Engine {
     /// ddb 源 seek 后丢旧 sink 重开，新 sink 的 get_pos 从 0 起算，
     /// 记下重开时的轨内起点，位置显示与“是否播完”都靠它补回来。
     ddb_pos_base: f64,
+    /// 当前 sink 里排队的段（播放列表索引, 段长秒, 该段播完标记）。
+    /// 只有"同文件连续区间"才会多于一段。
+    chain: Vec<(usize, f64, Arc<AtomicBool>)>,
+    /// 当前正在放的是链上第几段；换段（或跳转后）会更新
+    chain_cursor: Option<usize>,
+    /// 已经尝试过衔接的段号，避免每 50ms 重试一次
+    prefetch_tried: Option<usize>,
+    /// 上一次读到的 sink 位置。用来识别"换了源"：rodio 的位置是**当前源**内的位置，
+    /// 队列里换到下一段时会跳回 0，这就是换段的信号。
+    last_raw: f64,
     /// 电台断流检测：位置多久没动就重连
     stream_mark: f64,
     stream_mark_at: std::time::Instant,
@@ -705,6 +715,10 @@ impl Engine {
             ddb_path: None,
             ddb_range: None,
             ddb_pos_base: 0.0,
+            chain: Vec::new(),
+            chain_cursor: None,
+            prefetch_tried: None,
+            last_raw: 0.0,
             sink: None,
             null: None,
         }
@@ -870,6 +884,9 @@ impl Engine {
         self.ddb_path = None;
         self.ddb_pos_base = 0.0;
         self.stream_playing = false;
+        self.chain.clear();
+        self.chain_cursor = None;
+        self.prefetch_tried = None;
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Stopped;
             st.position = st.length;
@@ -883,18 +900,44 @@ impl Engine {
             return;
         }
         let length = self.state.lock().map(|s| s.length).unwrap_or(0.0);
-        let target = pos.clamp(0.0, if length > 0.0 { length } else { pos.max(0.0) });
+        // 别把跳转点放到曲尾整点：区间源在终点前就 EOF，落点正好压线会让
+        // "源播完但位置没到长度"的判定卡住；留 50ms 余量。
+        let hi = if length > 0.0 { (length - 0.05).max(0.0) } else { pos.max(0.0) };
+        let target = pos.clamp(0.0, hi);
         if let Some(path) = self.ddb_path.clone() {
             // ddb 源不实现 try_seek：丢掉旧 sink，按新位置重开一个。
             if let Some(old) = self.sink.take() {
                 old.stop();
             }
-            match self.try_device_start_at(&path, Some(target), self.ddb_range) {
+            let range = self.ddb_range;
+            match self.try_device_start_at(&path, Some(target), range) {
                 Ok((sink, info)) => {
+                    // 重开后的源已经在段内 `target` 处，但 sink 的原始位置又从 0 起算，
+                    // 所以跳转点要当基准加回去（整文件/区间两种都要）。
+                    self.ddb_pos_base = target;
                     self.sink = Some(sink);
+                    let seg_len = if info.length > 0.0 { info.length } else { target };
+                    // 跳转后这个 sink 里又只剩当前这一段；尾巴若还是同一文件的连续下一轨，
+                    // tick 里的 prefetch 会把它接回同一条链。
+                    let cur = self.playlist.lock().ok().and_then(|p| p.playing);
+                    match cur {
+                        Some(idx) => {
+                            self.chain = vec![(idx, seg_len, info.done)];
+                            self.chain_cursor = Some(0);
+                        }
+                        None => {
+                            self.chain.clear();
+                            self.chain_cursor = None;
+                        }
+                    }
+                    self.prefetch_tried = None;
+                    self.last_raw = 0.0;
+                    log::info!(
+                        "seek 到 {target:.3}s（range={range:?}，重开后 seg_len={seg_len:.3}）"
+                    );
                     if let Ok(mut st) = self.state.lock() {
                         st.position = target;
-                        st.length = if info.length > 0.0 { info.length } else { st.length };
+                        st.length = seg_len;
                     }
                 }
                 Err(err) => log::warn!("ddb seek 失败：{err}"),
@@ -991,6 +1034,7 @@ impl Engine {
         let length;
         let format;
         let message;
+        let mut seg_done: Option<Arc<AtomicBool>> = None;
 
         let range = entry.range.map(|r| (r.start, r.end));
         match self.try_device_start_at(&media_path, None, range) {
@@ -999,6 +1043,7 @@ impl Engine {
                 sample_rate = info.sample_rate;
                 length = tagged_length(&entry, info.length);
                 format = info.format;
+                seg_done = Some(info.done);
                 message = format!("正在播放 {}", entry.display_title());
                 log::info!("play #{} {}", index, entry.path.display());
             }
@@ -1028,6 +1073,16 @@ impl Engine {
                 }
             }
         }
+
+        // 新起播：这个 sink 里目前只有这一段
+        self.chain = vec![(
+            index,
+            length,
+            seg_done.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+        )];
+        self.chain_cursor = Some(0);
+        self.prefetch_tried = None;
+        self.last_raw = 0.0;
 
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Playing;
@@ -1149,6 +1204,99 @@ impl Engine {
         self.try_device_start_at(path, None, None)
     }
 
+    /// 按当前开关选一条解码路径，返回统一包装的解码源。
+    ///
+    /// 之所以要这一层：`try_device_start_at`（新建 sink）与 `prefetch_next`（往现有 sink 里追）
+    /// 必须用完全相同的规则选解码器，否则"第一轨走 ddb、第二轨走 symphonia"这种错配会
+    /// 在衔接处炸出采样率/声道不一致。
+    fn build_source(
+        &self,
+        path: &Path,
+        range: Option<(f64, Option<f64>)>,
+        seek: Option<f64>,
+    ) -> anyhow::Result<BuiltSource> {
+        // aa/wv 这类格式 vendored 的 ddb 内核（纯 symphonia）解不了，硬试只会白跑一趟
+        // 再回退出转码；直接判给 ffmpeg 兜底。
+        if std::env::var_os("DDB_ENGINE").is_some() && !needs_ffmpeg(path) {
+            let opened = match range {
+                Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
+                None => auddb::DdbSource::open(path),
+            };
+            match opened {
+                Ok(mut src) => {
+                    if let Some(secs) = seek {
+                        src.seek_to(secs)?;
+                    }
+                    return Ok(BuiltSource { src: AnySource::Ddb(src), ddb: true, ffmpeg: false });
+                }
+                Err(err) => {
+                    log::warn!("ddb 打不开 {}（{err}），回退 symphonia/ffmpeg", path.display());
+                }
+            }
+        }
+        let (src, _wav, used_ffmpeg) = match range {
+            Some((start, end)) => match open_range_with_fallback(path, start, end) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    // 连转码后裁区间都失败：宁可整文件放，也不要整轨消失
+                    log::warn!("区间解码失败（{err}），改为整文件播放：{}", path.display());
+                    open_with_fallback(path)?
+                }
+            },
+            None => open_with_fallback(path)?,
+        };
+        Ok(BuiltSource { src: AnySource::Sym(src), ddb: false, ffmpeg: used_ffmpeg })
+    }
+
+    /// 同一文件、区间首尾相接时，把下一段提前追到**同一个** sink 上。
+    ///
+    /// 换轨时"停旧 sink → 建新 sink → 等第一个缓冲填满"这段空档，就是 CUE 专辑里
+    /// 每轨之间能听见的那一下；`Sink::append` 是同一混音源内的顺序排队，队列切换是采样连续的。
+    /// 只在"上一轨终点 == 下一轨起点（容差 0.02s）且同一文件"时才这么做——别的场景
+    /// （乱序、随机、跨文件）保持原来的每轨一个 sink，不给已验证的路径添风险。
+    fn prefetch_next(&mut self, seg: usize, in_seg: f64, seg_len: f64) {
+        if self.prefetch_tried == Some(seg) {
+            return;
+        }
+        // 已经有下一段排着了，或者还没接近本段尾巴
+        if seg + 1 != self.chain.len() || seg_len <= 0.0 || in_seg + 0.45 < seg_len {
+            return;
+        }
+        let Some(cur_idx) = self.chain.get(seg).map(|c| c.0) else { return };
+        let (path, cur_end, next_idx, next_path, next_range) = {
+            let pl = match self.playlist.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            let Some(cur) = pl.entries.get(cur_idx) else { return };
+            let Some(nxt) = pl.entries.get(cur_idx + 1) else { return };
+            let Some(cur_range) = cur.range else { return };
+            let Some(cur_end) = cur_range.end else { return };
+            (cur.path.clone(), cur_end, cur_idx + 1, nxt.path.clone(), nxt.range.map(|r| (r.start, r.end)))
+        };
+        self.prefetch_tried = Some(seg);
+        let Some((next_start, next_end)) = next_range else { return };
+        if next_path != path || (cur_end - next_start).abs() > 0.02 {
+            return;
+        }
+        let built = match self.build_source(&next_path, Some((next_start, next_end)), None) {
+            Ok(b) => b,
+            Err(err) => {
+                log::warn!("衔接下一轨失败（{err}），仍按新建 sink 推进：{}", next_path.display());
+                return;
+            }
+        };
+        let len = built.src.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let done = Arc::new(AtomicBool::new(false));
+        let wrapped = SegSource { inner: built.src, done: done.clone() };
+        let Some(sink) = self.sink.take() else { return };
+        let tapped = TapSource::new(EqSource::new(wrapped, self.eq.clone()), self.spectrum.clone());
+        sink.append(tapped);
+        self.sink = Some(sink);
+        self.chain.push((next_idx, len, done));
+        log::info!("衔接下一轨到同一个 sink：{} @ {next_start:.3}s", next_path.display());
+    }
+
     /// `seek` 只在 ddb 路径下用到：rodio 的 `try_seek` 表达不了 ddb 的错误类型，
     /// 所以跳转 = 重新开一个解码器再 `seek_to`。
     fn try_device_start_at(
@@ -1176,82 +1324,30 @@ impl Engine {
             anyhow::bail!("没有音频输出设备");
         };
 
-        // DDB_ENGINE=1：本地文件改走 ddb-rs 的解码内核（CUE 分轨、ape、mp3 gapless 的宿主修正），
-        // 输出仍然是 rodio 的 Sink，EQ 与频谱链一路不动。
-        // aa/wv 这类格式 vendored 的 ddb 内核（纯 symphonia）解不了，硬试只会白跑一趟
-        // 再回退出转码；直接判给 ffmpeg 兜底。
-        if std::env::var_os("DDB_ENGINE").is_some() && !needs_ffmpeg(path) {
-            let opened = match range {
-                Some((start, end)) => auddb::DdbSource::open_range(path, start, end),
-                None => auddb::DdbSource::open(path),
-            };
-            match opened {
-                Ok(mut src) => {
-                    if let Some(secs) = seek {
-                        src.seek_to(secs)?;
-                    }
-                    let sample_rate = src.sample_rate();
-                    let length = src.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                    let eq_source = EqSource::new(src, self.eq.clone());
-                    let tapped = TapSource::new(eq_source, self.spectrum.clone());
-                    let sink = Sink::try_new(handle)?;
-                    sink.append(tapped);
-                    sink.set_volume(self.volume);
-                    sink.play();
-                    self.ddb_path = Some(path.to_path_buf());
-                    self.ddb_pos_base = seek.unwrap_or(0.0);
-                    self.ddb_range = range;
-                    return Ok((
-                        sink,
-                        StreamInfo {
-                            sample_rate,
-                            length,
-                            format: format!("{} · ddb", path_format(path)),
-                        },
-                    ));
-                }
-                Err(err) => {
-                    log::warn!("ddb 打不开 {}（{err}），回退 symphonia/ffmpeg", path.display());
-                }
-            }
-        }
-        let (decoder, _played, used_ffmpeg) = match range {
-            Some((start, end)) => match open_range_with_fallback(path, start, end) {
-                Ok(parts) => parts,
-                Err(err) => {
-                    // 连转码后裁区间都失败：宁可整文件放，也不要整轨消失
-                    log::warn!("区间解码失败（{err}），改为整文件播放：{}", path.display());
-                    open_with_fallback(path)?
-                }
-            },
-            None => open_with_fallback(path)?,
-        };
-        let sample_rate = decoder.sample_rate();
-        let length = decoder
-            .total_duration()
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-
-        let eq_source = EqSource::new(decoder, self.eq.clone());
+        let built = self.build_source(path, range, seek)?;
+        let sample_rate = built.src.sample_rate();
+        let length = built.src.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let done = Arc::new(AtomicBool::new(false));
+        let seg = SegSource { inner: built.src, done: done.clone() };
+        let eq_source = EqSource::new(seg, self.eq.clone());
         let tapped = TapSource::new(eq_source, self.spectrum.clone());
-
         let sink = Sink::try_new(handle)?;
         sink.append(tapped);
         sink.set_volume(self.volume);
         sink.play();
-
-        Ok((
-            sink,
-            StreamInfo {
-                sample_rate,
-                length,
-                format: if used_ffmpeg {
-                    format!("{} · FFmpeg", path_format(path))
-                } else {
-                    path_format(path)
-                },
-            },
-        ))
+        if built.ddb {
+            self.ddb_path = Some(path.to_path_buf());
+            self.ddb_pos_base = seek.unwrap_or(0.0);
+            self.ddb_range = range;
+        }
+        let format = if built.ddb {
+            format!("{} · ddb", path_format(path))
+        } else if built.ffmpeg {
+            format!("{} · FFmpeg", path_format(path))
+        } else {
+            path_format(path)
+        };
+        Ok((sink, StreamInfo { sample_rate, length, format, done }))
     }
 
     fn fail(&mut self, title: &str, message: &str) {
@@ -1313,13 +1409,59 @@ impl Engine {
         }
 
         let mut advance = false;
-        if let Some(sink) = &self.sink {
-            // ddb seek 重开的 sink 从 0 计时，加回重开起点才是轨内真实位置
-            let pos = self.ddb_pos_base + sink.get_pos().as_secs_f64();
-            if let Ok(mut st) = self.state.lock() {
-                st.position = pos;
+        // 先把 sink 的两个读数取出来（后面 prefetch 要 &mut self，不能再借着 sink 的不可变借用）
+        let sink_read = self.sink.as_ref().map(|s| (s.get_pos().as_secs_f64(), s.empty()));
+        if let Some((raw, sink_empty)) = sink_read {
+            if self.chain.is_empty() {
+                // 单段（普通文件，或跳转后重建的 sink）：位置是 sink 从 0 起算的原始值
+                let pos = self.ddb_pos_base + raw;
+                if let Ok(mut st) = self.state.lock() {
+                    st.position = pos;
+                }
+                advance = sink_empty && (device_length <= 0.0 || pos >= device_length - 0.05);
+            } else {
+                // 多段（CUE 同文件连续区间）：换段的可靠信号是"这一段的源已经读到 EOF"。
+                // rodio 的 `get_pos` 是**当前源**内的位置，队列换到下一段会跳回 0，
+                // 位置突变只当兜底用——个体检不出 seek 到段尾那种"位置还没到长度源就完了"。
+                let cursor = self.chain_cursor.unwrap_or(0);
+                let seg_finished = self
+                    .chain
+                    .get(cursor)
+                    .map(|c| c.2.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if (seg_finished || raw + 0.05 < self.last_raw) && cursor + 1 < self.chain.len() {
+                    self.chain_cursor = Some(cursor + 1);
+                    // 新的一段在自己的源里又从 0 起算，跳转偏移失效
+                    self.ddb_pos_base = 0.0;
+                    if let Some(&(idx, len, _)) = self.chain.get(cursor + 1) {
+                        if let Ok(mut pl) = self.playlist.lock() {
+                            pl.mark_playing(idx);
+                        }
+                        if let Ok(mut st) = self.state.lock() {
+                            st.current = Some(idx);
+                            st.length = len;
+                        }
+                    }
+                    // 换了段，曲名/艺人/专辑要跟着换成这一轨的
+                    self.refresh_titles();
+                    log::info!("链上换段：第 {} 段，剩 {}", cursor + 1, self.chain.len());
+                }
+                self.last_raw = raw;
+                let seg = self.chain_cursor.unwrap_or(0);
+                let seg_len = self.chain.get(seg).map(|c| c.1).unwrap_or(0.0);
+                // 跳转起播时源可能已经被 seek 到段内某处，sink 位置仍从 0 计；
+                // 所以"段内位置"= 跳转基准 + sink 原始位置。
+                let in_seg = self.ddb_pos_base + raw;
+                let shown = if seg_len > 0.0 && in_seg > seg_len { seg_len } else { in_seg };
+                if let Ok(mut st) = self.state.lock() {
+                    st.position = shown;
+                }
+                // 只剩不到 0.45 秒：同文件连续区间就把下一段提前追到同一个 sink
+                if seg + 1 == self.chain.len() && seg_len > 0.0 && in_seg + 0.45 >= seg_len {
+                    self.prefetch_next(seg, in_seg, seg_len);
+                }
+                advance = sink_empty && ((seg_len <= 0.0 || in_seg >= seg_len - 0.05) || self.chain.get(seg).map(|c| c.2.load(Ordering::SeqCst)).unwrap_or(false));
             }
-            advance = sink.empty() && (device_length <= 0.0 || pos >= device_length - 0.05);
         } else if let Some(null) = &self.null {
             let pos = null.position();
             if let Ok(mut st) = self.state.lock() {
@@ -1329,6 +1471,16 @@ impl Engine {
         }
 
         if advance {
+            // 链上可能排了好几段：从最后一段往后翻，别从头再数一遍
+            if let Some(last) = self.chain.last().map(|c| c.0) {
+                if let Ok(mut pl) = self.playlist.lock() {
+                    pl.mark_playing(last);
+                }
+            }
+            self.chain.clear();
+            self.chain_cursor = None;
+            self.prefetch_tried = None;
+            self.last_raw = 0.0;
             self.step(true);
         }
     }
@@ -1338,6 +1490,8 @@ struct StreamInfo {
     sample_rate: u32,
     length: f64,
     format: String,
+    /// 这一段播到 EOF 就会被置位，换轨判定用它而不是靠位置突变去猜
+    done: Arc<AtomicBool>,
 }
 
 /// 标签里的时长更可信（rodio 对部分 wav 头会算错）。
@@ -1745,6 +1899,112 @@ pub fn media_duration_any(path: &Path) -> Option<f64> {
         .ok()
         .and_then(|s| s.total_duration())
         .map(|d| d.as_secs_f64())
+}
+
+/// 两条解码路径产出的源类型不同（ddb / symphonia），但都要能塞进同一个 `Sink`。
+/// CUE 同一文件的多条轨"衔接播放"就靠它：只有同一种 `Source` 类型才能前后 `append` 到同一队列。
+enum AnySource {
+    Ddb(auddb::DdbSource),
+    Sym(SymSource),
+}
+
+impl Iterator for AnySource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        match self {
+            Self::Ddb(s) => s.next(),
+            Self::Sym(s) => s.next(),
+        }
+    }
+}
+
+impl Source for AnySource {
+    fn current_frame_len(&self) -> Option<usize> {
+        match self {
+            Self::Ddb(s) => <auddb::DdbSource as Source>::current_frame_len(s),
+            Self::Sym(s) => <SymSource as Source>::current_frame_len(s),
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            Self::Ddb(s) => <auddb::DdbSource as Source>::channels(s),
+            Self::Sym(s) => <SymSource as Source>::channels(s),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Ddb(s) => <auddb::DdbSource as Source>::sample_rate(s),
+            Self::Sym(s) => <SymSource as Source>::sample_rate(s),
+        }
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        match self {
+            Self::Ddb(s) => <auddb::DdbSource as Source>::total_duration(s),
+            Self::Sym(s) => <SymSource as Source>::total_duration(s),
+        }
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        match self {
+            Self::Ddb(s) => <auddb::DdbSource as Source>::try_seek(s, pos),
+            Self::Sym(s) => <SymSource as Source>::try_seek(s, pos),
+        }
+    }
+}
+
+/// 排进 sink 队列的一段源：读到 EOF 时把 `done` 置位。
+///
+/// rodio 的 `Sink::get_pos` 是"当前源内"的位置，队列切到下一段才归零，
+/// 只在 tick 里靠"位置突然变小"去推换段，会在 seek 到段尾这类边界上漏判。
+/// 直接让源自己报告"我播完了"，换段判定就变成确定事件。
+struct SegSource {
+    inner: AnySource,
+    done: Arc<AtomicBool>,
+}
+
+impl Iterator for SegSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        let item = self.inner.next();
+        if item.is_none() {
+            self.done.store(true, Ordering::SeqCst);
+        }
+        item
+    }
+}
+
+impl Source for SegSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
+    }
+}
+
+/// `build_source` 的产物：源本身 + 走了哪条路径（决定 `format` 标记与 seek 方式）。
+struct BuiltSource {
+    src: AnySource,
+    ddb: bool,
+    ffmpeg: bool,
 }
 
 /// 先按原文件开，失败（或格式明显 symphonia 不支持）再用 ffmpeg 转码后开。
