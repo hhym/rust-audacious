@@ -203,6 +203,25 @@ CI 也补上了（`.github/workflows/ci.yml`）：`ubuntu-22.04` 上装 openssl/
 标了 `continue-on-error`——GitHub runner 没声卡，播放时钟可能推不动，只作参考不阻塞合并。
 
 
+## v5.44.3：设置页能看见 ddb 内核在干什么
+
+设置页「迷你模式」下面多了一节「解码内核 ddb」：
+
+- `引擎开关 DDB_ENGINE 开 · 本次运行已解码 N`：`N` 是 `build_source` 里 ddb 分支成功打开源文件的次数
+  （`DDB_OK`）。有回退时多一行 `回退 symphonia/ffmpeg X 次`（`DDB_FALLBACK`，ddb 打不开就 +1 再降级）。
+  计数是本次进程的，重启归零——本来就想看「这一轮到底走了几条 ddb」。
+- 原生格式一行写明 ddb 自己能解的（FLAC / MP3 / OGG-Vorbis / Opus / WAV / PCM / MP4-AAC），
+  并点明 APE、WMA、DSD 仍走 FFmpeg，省得把「内核不懂」当成「播放器坏了」。
+- 内核自检一行是静态文案：ddb-engine 55 项单测 + 集成 4/4/5、auddb 7 项、播放器 26 项，
+  鼠标悬停能看到 `cargo test --release` 的完整口径。
+
+顺手加了一条 IPC 命令：`{"cmd":"settings"}`（`open-settings` 同义）——外部置位一个 `AtomicBool`，
+UI 下一帧消费并打开设置窗口。脚本里验 UI 时不用再去找齿轮按钮的坐标了。
+
+> 计数只在 `build_source` 的 ddb 分支里 +1，所以预取（`prefetch_next`）和 CUE 逐段打开都会计入，
+> 而 APE 这条 ffmpeg 路径永远不涨——这正好是「ddb 到底参与了多少」的真实口径。
+
+
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；

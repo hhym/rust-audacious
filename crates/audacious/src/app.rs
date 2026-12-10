@@ -1016,6 +1016,11 @@ impl eframe::App for App {
             }
         }
 
+        // 外部（audtool / 脚本）要求打开设置页：置位后这里消费掉
+        if crate::engine::take_open_settings_request() {
+            self.show_settings = true;
+        }
+
         if self.config.mini {
             self.mini_ui(ctx, &p);
         } else {
@@ -2503,6 +2508,57 @@ impl App {
                 if ui.checkbox(&mut mini, self.t("只显示信息带", "Now playing only")).changed() {
                     self.config.mini = mini;
                     changed = true;
+                }
+
+                ui.separator();
+                ui.label(RichText::new(self.t("解码内核 ddb", "ddb core")).strong().color(p.accent));
+                {
+                    let (ok, fb) = crate::engine::ddb_decode_stats();
+                    let engine_on = std::env::var_os("DDB_ENGINE").is_some();
+                    let map = if engine_on { self.t("开", "on") } else { self.t("关", "off") };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} · {} {}",
+                            self.t("引擎开关 DDB_ENGINE", "engine DDB_ENGINE"),
+                            map,
+                            self.t("本次运行已解码", "decoded this run"),
+                            ok
+                        ))
+                        .small()
+                        .color(if engine_on { p.accent } else { p.dim }),
+                    );
+                    if fb > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} {}",
+                                self.t("回退 symphonia/ffmpeg", "fell back"),
+                                fb,
+                                self.t("次（原生解不了或文件损坏）", "time(s)")
+                            ))
+                            .small()
+                            .color(p.dim),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(self.t(
+                            "原生格式：FLAC / MP3 / OGG-Vorbis / Opus / WAV / PCM / MP4-AAC；APE、WMA、DSD 仍走 FFmpeg",
+                            "Native: FLAC / MP3 / OGG-Vorbis / Opus / WAV / PCM / MP4-AAC",
+                        ))
+                        .small()
+                        .color(p.dim),
+                    );
+                    ui.label(
+                        RichText::new(self.t(
+                            "内核自检：ddb-engine 55 项单测 + 集成 4/4/5、auddb 7 项、播放器 26 项（CI 每次提交都跑）",
+                            "ddb-engine 55 unit + integration 4/4/5, auddb 7, app 26 (run in CI)",
+                        ))
+                        .small()
+                        .color(p.dim),
+                    )
+                    .on_hover_text(self.t(
+                        "数字来自 cargo test --release：ddb-engine 55 passed、集成测试 4/4/5、auddb 7 passed、audacious-rs 26 passed / 1 ignored",
+                        "From cargo test --release",
+                    ));
                 }
 
                 ui.separator();

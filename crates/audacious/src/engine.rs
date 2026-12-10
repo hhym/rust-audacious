@@ -1271,9 +1271,11 @@ impl Engine {
                     if let Some(secs) = seek {
                         src.seek_to(secs)?;
                     }
+                    DDB_OK.fetch_add(1, Ordering::Relaxed);
                     return Ok(BuiltSource { src: AnySource::Ddb(src), ddb: true, ffmpeg: false });
                 }
                 Err(err) => {
+                    DDB_FALLBACK.fetch_add(1, Ordering::Relaxed);
                     log::warn!("ddb 打不开 {}（{err}），回退 symphonia/ffmpeg", path.display());
                 }
             }
@@ -1951,6 +1953,28 @@ pub fn warm_transcode_start(paths: Vec<PathBuf>) {
     if spawned.is_err() {
         WARM_RUNNING.store(false, Ordering::SeqCst);
     }
+}
+
+/// ddb 内核本次运行的解码计数：(成功, 打不开回退)
+static DDB_OK: AtomicU64 = AtomicU64::new(0);
+static DDB_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// 外部（audtool / 脚本）请求打开设置页的开关
+static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+
+/// 请求打开设置窗口；下一帧 UI 消费后自动复位。
+pub fn request_open_settings() {
+    OPEN_SETTINGS.store(true, Ordering::SeqCst);
+}
+
+/// UI 每帧问一次：有没有外部请求要打开设置页。
+pub fn take_open_settings_request() -> bool {
+    OPEN_SETTINGS.swap(false, Ordering::SeqCst)
+}
+
+/// 设置页显示：ddb 内核（成功解码次数, 回退次数）
+pub fn ddb_decode_stats() -> (u64, u64) {
+    (DDB_OK.load(Ordering::Relaxed), DDB_FALLBACK.load(Ordering::Relaxed))
 }
 
 /// 设置页显示：转码缓存（文件数, 字节数）

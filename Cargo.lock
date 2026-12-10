@@ -298,7 +298,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audacious-rs"
-version = "5.44.2"
+version = "5.44.3"
 dependencies = [
  "anyhow",
  "audcore",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "audcore"
-version = "5.44.2"
+version = "5.44.3"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "auddb"
-version = "5.44.2"
+version = "5.44.3"
 dependencies = [
  "anyhow",
  "ddb-abi",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "audplugins"
-version = "5.44.2"
+version = "5.44.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "audtool"
-version = "5.44.2"
+version = "5.44.3"
 dependencies = [
  "anyhow",
  "audcore",

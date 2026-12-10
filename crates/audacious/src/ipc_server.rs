@@ -177,6 +177,10 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
             shared.send(Cmd::Next);
             Response::empty()
         }
+        "settings" | "open-settings" => {
+            crate::engine::request_open_settings();
+            Response::empty()
+        }
         "playlist-remove" => match req.arg_u64(0) {
             Some(one_based) => {
                 let idx = one_based.saturating_sub(1) as usize;

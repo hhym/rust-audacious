@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/audcore", "crates/audplugins", "crates/audacious", "crates/audtool", "crates/auddb", "crates/ddb-abi", "crates/ddb-engine"]
 
 [workspace.package]
-version = "5.44.2"
+version = "5.44.3"
 edition = "2021"
 license = "BSD-2-Clause"
 
