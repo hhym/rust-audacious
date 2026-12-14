@@ -1356,19 +1356,23 @@ impl App {
                     );
                     // 加列表后后台在给 ape/wv 转 FLAC 缓存：底栏说一声，别让用户以为卡住
                     let (warming, wdone, wtotal, wname) = crate::engine::warm_transcode_state();
+                    let (wpending, wfailed) = crate::engine::warm_queue_stats();
                     if warming {
                         ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {}/{} {}",
-                                self.t("转码缓存", "Caching"),
-                                wdone,
-                                wtotal,
-                                wname
-                            ))
-                            .small()
-                            .color(p.dim),
+                        let mut text = format!(
+                            "{} {}/{} {}",
+                            self.t("转码缓存", "Caching"),
+                            wdone,
+                            wtotal,
+                            wname
                         );
+                        if wpending > 0 {
+                            text.push_str(&format!("（{} {}）", self.t("排队", "queued"), wpending));
+                        }
+                        if wfailed > 0 {
+                            text.push_str(&format!("· {} {}", self.t("失败", "failed"), wfailed));
+                        }
+                        ui.label(RichText::new(text).small().color(p.dim));
                         ctx.request_repaint_after(std::time::Duration::from_millis(400));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2653,6 +2657,42 @@ impl App {
                         self.toast = Some((format!("已清理 {n} 个转码缓存"), Instant::now()));
                     }
                 });
+
+                // 后台预热进度：大目录排进来会转很久，给个能停的按钮
+                let (warming, wdone, wtotal, wname) = crate::engine::warm_transcode_state();
+                let (wpending, wfailed) = crate::engine::warm_queue_stats();
+                if warming || wpending > 0 {
+                    ui.horizontal(|ui| {
+                        let mut text = format!(
+                            "{} {}/{}",
+                            self.t("后台预热", "Background pre-cache"),
+                            wdone,
+                            wtotal
+                        );
+                        if wpending > 0 {
+                            text.push_str(&format!("· {} {}", self.t("排队", "queued"), wpending));
+                        }
+                        if !wname.is_empty() {
+                            text.push_str(&format!("· {wname}"));
+                        }
+                        if wfailed > 0 {
+                            text.push_str(&format!("· {} {}", self.t("失败", "failed"), wfailed));
+                        }
+                        ui.label(RichText::new(text).small().color(p.dim));
+                        if ui
+                            .small_button(self.t("停止预热", "Stop"))
+                            .on_hover_text(self.t(
+                                "清空还没开始的排队任务，正在转的这个会转完",
+                                "Drops queued jobs; the one in flight finishes",
+                            ))
+                            .clicked()
+                        {
+                            let n = crate::engine::warm_transcode_cancel();
+                            self.toast =
+                                Some((format!("已停止预热，丢掉 {n} 个排队任务"), Instant::now()));
+                        }
+                    });
+                }
 
                 ui.separator();
                 ui.label(

@@ -181,6 +181,20 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
             crate::engine::request_open_settings();
             Response::empty()
         }
+        // 预热队列：脚本/audtool 侧也能看进度、清队列
+        "warm-status" => {
+            let (running, done, total, current) = crate::engine::warm_transcode_state();
+            let (pending, failed) = crate::engine::warm_queue_stats();
+            Response::ok(json!({
+                "running": running,
+                "done": done,
+                "total": total,
+                "pending": pending,
+                "failed": failed,
+                "current": current,
+            }))
+        }
+        "warm-stop" => Response::ok(json!(crate::engine::warm_transcode_cancel())),
         "playlist-remove" => match req.arg_u64(0) {
             Some(one_based) => {
                 let idx = one_based.saturating_sub(1) as usize;

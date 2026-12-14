@@ -222,6 +222,39 @@ UI 下一帧消费并打开设置窗口。脚本里验 UI 时不用再去找齿�
 > 而 APE 这条 ffmpeg 路径永远不涨——这正好是「ddb 到底参与了多少」的真实口径。
 
 
+## v5.44.4：预热改成真队列，能停，也不再丢请求
+
+上一版的预热是「忙就丢」：`WARM_RUNNING.swap(true)` 成功才转，否则整批新请求直接扔掉。
+拖一个大目录（或连续几次拖入）时几条入口会连着来几批路径，只有第一批被转，剩下的要等用户真去点
+播放才补——预热的意义就白费了。
+
+改成一条 `VecDeque` 待转队列：
+
+- `warm_transcode_start()` 现在只做「过滤 + 去重 + 入队」，然后 `warm_arm()` 保证有且只有一个
+  `transcode-warm` worker 在消费。忙的时候新请求只是往后排，不再丢。
+- 去重口径：同一路径队列里已有、缓存里已有、文件不存在、不需要 ffmpeg 的，一律跳过；
+  抽成纯函数 `warm_enqueue()`，单测 `warm_enqueue_dedups_and_filters` 用临时文件直接验。
+- 收尾用 `warm_worker_done()`：worker 退出时先放 `WARM_RUNNING`，再看队列——空则收尾，非空就再起一轮。
+  顺序反过来会出现「push 撞上退出」导致请求留在队列里没人转。
+- `warm_transcode_cancel()` 清空队列（返回丢掉几个），正在转的那一个会转完——ffmpeg 子进程不硬杀，
+  半截 `.flac.part` 反而更脏。
+
+UI 与 IPC：
+
+- 底栏「转码缓存 N/M 文件名」后面补 `（排队 K）`，有失败再补 `· 失败 J`。
+- 设置页「解码插件」下多一行 `后台预热 N/M·排队 K·当前文件名·失败 J` 和「停止预热」按钮。
+- 新 IPC：`{"cmd":"warm-status"}` 返回 `{running,done,total,pending,failed,current}`，
+  `{"cmd":"warm-stop"}` 返回清掉的队列长度。脚本验队列不用再猜界面坐标。
+- `warm_transcode_state()` 改成跑完也保留 `done/total`（底栏靠第一个字段决定显不显示），
+  设置页和脚本都能回看这一轮转了多少。
+
+验收：新增 `scripts/verify_warm_queue.sh`（5 条断言，Xvfb + 无头静音解码）——240 秒素材造 4 个 `.wv`，
+三次独立 `playlist-add` 连着发，要求峰值排队 ≥2、采样期内看到 `running=true`、3 个 flac 全部落地、
+收尾 `done==total` 且 `failed==0`；再灌一批后 `warm-stop` 要求 `pending` 归零。实测全部通过。
+`scripts/verify_auddb.sh` 仍是 35 通过 / 0 失败，`cargo test --release`：auddb 7、ddb-engine 55
+（+集成 4/4/5）、audacious-rs 27 passed / 1 ignored（新增的那条预热队列单测）。
+
+
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；

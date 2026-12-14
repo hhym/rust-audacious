@@ -6,6 +6,7 @@
 //! 没有可用音频设备时（服务器、CI、声卡被独占）自动进入「静音解码」模式：
 //! 仍然按实时速度解码、驱动频谱与进度，只是不出声，相当于 Audacious 的空输出插件。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -1870,15 +1871,25 @@ pub fn cleanup_transcode_cache() {
 
 /// 加列表后的预热：`.ape/.wv` 这类要先转码的文件在后台先转一遍，
 /// 用户点播放时缓存已经好了，不用干等第一次的 4 秒。
+///
+/// 用队列而不是「忙就丢请求」：导一个大目录时几条入口会连着来一批路径，
+/// 丢了就得等用户真去点播放才补转，白等了预热的意义。
 #[derive(Clone, Default)]
 struct WarmJob {
     running: bool,
     done: usize,
     total: usize,
     current: String,
+    /// 还在队列里没开始的
+    pending: usize,
+    /// 转失败的（文件坏了 / 磁盘满），不重试，记个数给设置页看
+    failed: usize,
 }
 
 static WARM_JOB: Mutex<Option<WarmJob>> = Mutex::new(None);
+/// 待转队列：先进先出，同一路径只排一次
+static WARM_QUEUE: Mutex<VecDeque<PathBuf>> = Mutex::new(VecDeque::new());
+/// 是否已有一个 worker 活着（防重复起线程）
 static WARM_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn warm_set(f: impl FnOnce(&mut WarmJob)) {
@@ -1889,69 +1900,146 @@ fn warm_set(f: impl FnOnce(&mut WarmJob)) {
     f(guard.get_or_insert_with(WarmJob::default));
 }
 
+fn warm_queue_lock() -> std::sync::MutexGuard<'static, VecDeque<PathBuf>> {
+    match WARM_QUEUE.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    }
+}
+
 /// 底栏轮询：(是否在转, 已完成, 总数, 当前文件名)
+/// 跑完也保留 done/total（底栏靠第一个字段决定显不显示），方便设置页/脚本回看这一轮转了多少。
 pub fn warm_transcode_state() -> (bool, usize, usize, String) {
     let guard = match WARM_JOB.lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
     match guard.as_ref() {
-        Some(j) if j.running => (true, j.done, j.total, j.current.clone()),
-        _ => (false, 0, 0, String::new()),
+        Some(j) => (j.running, j.done, j.total, j.current.clone()),
+        None => (false, 0, 0, String::new()),
     }
 }
 
-/// 把需要 ffmpeg 的文件丢给一个后台线程顺序转码，已经在缓存里的直接跳过。
-/// 同时只跑一个预热线程：忙的时候新请求直接丢弃（下次加列表会再补）。
+/// 设置页轮询：还有几个在排队、几个转失败了
+pub fn warm_queue_stats() -> (usize, usize) {
+    let pending = warm_queue_lock().len();
+    let failed = match WARM_JOB.lock() {
+        Ok(g) => g.as_ref().map(|j| j.failed).unwrap_or(0),
+        Err(e) => e.into_inner().as_ref().map(|j| j.failed).unwrap_or(0),
+    };
+    (pending, failed)
+}
+
+/// 挑出真正要排队的：必须是需要 ffmpeg 的真实文件、缓存里还没有、队列里也没排过。
+/// 抽成独立的纯函数，好在单测里用临时文件直接验去重与过滤。
+fn warm_enqueue(paths: Vec<PathBuf>, queue: &mut VecDeque<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: std::collections::HashSet<PathBuf> = queue.iter().cloned().collect();
+    let mut added = Vec::new();
+    for p in paths {
+        if !needs_ffmpeg(&p) || !p.is_file() || transcode_cached(&p) {
+            continue;
+        }
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        queue.push_back(p.clone());
+        added.push(p);
+    }
+    added
+}
+
+/// 清空还没开始的预热，返回被丢掉的数量；正在转的那一个会转完。
+/// 用户删了队列 / 换盘 / 嫌吵的时候用。
+pub fn warm_transcode_cancel() -> usize {
+    let removed = {
+        let mut q = warm_queue_lock();
+        let n = q.len();
+        q.clear();
+        n
+    };
+    warm_set(|j| j.pending = 0);
+    if removed > 0 {
+        log::info!("预热转码已清空队列：{removed} 个文件");
+    }
+    removed
+}
+
+/// 起一个 worker 把队列里的转完。已有 worker 时直接返回。
+fn warm_arm() {
+    if WARM_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if warm_queue_lock().is_empty() {
+        WARM_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("transcode-warm".into())
+        .spawn(|| {
+            loop {
+                let next = warm_queue_lock().pop_front();
+                let Some(path) = next else { break };
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let pending = warm_queue_lock().len();
+                warm_set(|j| {
+                    j.running = true;
+                    j.current = name;
+                    j.pending = pending;
+                });
+                if let Err(err) = transcode(&path) {
+                    log::warn!("预热转码失败 {}：{err}", path.display());
+                    warm_set(|j| j.failed += 1);
+                }
+                warm_set(|j| j.done += 1);
+            }
+            warm_worker_done();
+        });
+    if spawned.is_err() {
+        WARM_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 把需要 ffmpeg 的文件排进后台队列顺序转码，已经在缓存里的直接跳过。
+/// 不再丢请求：忙的时候只是往后排，几条入口连着来也能全部转完。
 pub fn warm_transcode_start(paths: Vec<PathBuf>) {
     if ffmpeg_path().is_none() {
         return;
     }
-    let todo: Vec<PathBuf> = {
-        let mut seen = std::collections::HashSet::new();
-        paths
-            .into_iter()
-            .filter(|p| needs_ffmpeg(p) && p.is_file() && !transcode_cached(p))
-            .filter(|p| seen.insert(p.clone()))
-            .collect()
+    let added = {
+        let mut q = warm_queue_lock();
+        warm_enqueue(paths, &mut q)
     };
-    if todo.is_empty() || WARM_RUNNING.swap(true, Ordering::SeqCst) {
+    if added.is_empty() {
         return;
     }
-    let total = todo.len();
+    let n = added.len();
+    let pending = warm_queue_lock().len();
     warm_set(|j| {
         j.running = true;
-        j.done = 0;
-        j.total = total;
-        j.current = String::new();
+        j.total += n;
+        j.pending = pending;
     });
-    log::info!("预热转码开始：{total} 个文件");
-    let spawned = std::thread::Builder::new()
-        .name("transcode-warm".into())
-        .spawn(move || {
-            for (i, path) in todo.iter().enumerate() {
-                warm_set(|j| {
-                    j.done = i;
-                    j.current = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                });
-                if let Err(err) = transcode(path) {
-                    log::warn!("预热转码失败 {}：{err}", path.display());
-                }
-            }
-            warm_set(|j| {
-                j.running = false;
-                j.done = total;
-                j.total = total;
-                j.current = String::new();
-            });
-            WARM_RUNNING.store(false, Ordering::SeqCst);
-            log::info!("预热转码完成：{total} 个文件");
+    log::info!("预热转码入队：{n} 个文件（队列 {}）", pending);
+    warm_arm();
+}
+
+/// worker 线程退出时调用（包一层方便测试/复用）：标空闲，并把可能又进来的请求接上。
+fn warm_worker_done() {
+    WARM_RUNNING.store(false, Ordering::SeqCst);
+    let pending = warm_queue_lock().len();
+    if pending == 0 {
+        warm_set(|j| {
+            j.running = false;
+            j.current.clear();
+            j.pending = 0;
         });
-    if spawned.is_err() {
-        WARM_RUNNING.store(false, Ordering::SeqCst);
+        log::info!("预热转码队列已清空");
+    } else {
+        // 收尾瞬间又来了新文件：接着转
+        warm_arm();
     }
 }
 
@@ -2524,5 +2612,30 @@ mod tests {
         assert!(pos < 0.5, "0.2 秒内不该超过区间长度 0.4，实际 {pos}");
         assert!(pos > 0.05, "位置应该在动，实际 {pos}");
         player.stop();
+    }
+
+    /// 预热队列不丢请求：同一路径排两次只留一个，已有缓存和不需要 ffmpeg 的跳过。
+    #[test]
+    fn warm_enqueue_dedups_and_filters() {
+        let dir = std::env::temp_dir().join("audacious-warm-enqueue");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ape = dir.join("a.ape");
+        let wv = dir.join("b.wv");
+        let flac = dir.join("c.flac");
+        std::fs::write(&ape, b"x").unwrap();
+        std::fs::write(&wv, b"x").unwrap();
+        std::fs::write(&flac, b"x").unwrap();
+
+        let mut q: VecDeque<PathBuf> = VecDeque::new();
+        // 第一条入口先排一批
+        let first = warm_enqueue(vec![ape.clone(), flac.clone()], &mut q);
+        assert_eq!(first.len(), 1, "flac 不需要 ffmpeg，应该被过滤");
+        assert_eq!(first[0], ape);
+        // 第二条入口又带同一批（大目录两条入口连着来）：不能重复排队
+        let second = warm_enqueue(vec![ape.clone(), wv.clone(), dir.join("nope.ape")], &mut q);
+        assert_eq!(second, vec![wv.clone()], "只该新增 wv，ape 已排队，缺失文件丢掉");
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop_front().unwrap(), ape);
+        assert_eq!(q.pop_front().unwrap(), wv);
     }
 }
