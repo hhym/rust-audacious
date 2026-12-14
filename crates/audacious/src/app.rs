@@ -2634,17 +2634,23 @@ impl App {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let (files, bytes) = crate::engine::transcode_cache_stats();
+                    let limit = crate::engine::transcode_cache_limit();
                     ui.label(
                         RichText::new(format!(
-                            "{} {} {} · {:.1} MB",
+                            "{} {} {} · {:.1} / {:.1} MB",
                             self.t("转码缓存", "Transcode cache"),
                             files,
                             self.t("个文件", "files"),
-                            bytes as f64 / 1_048_576.0
+                            bytes as f64 / 1_048_576.0,
+                            limit as f64 / 1_048_576.0
                         ))
                         .small()
                         .color(p.dim),
-                    );
+                    )
+                    .on_hover_text(self.t(
+                        "超过上限时按最久未用自动删，可用环境变量 AUDACIOUS_TRANSCODE_CACHE_MB 调整",
+                        "Oldest entries are evicted past the limit; set AUDACIOUS_TRANSCODE_CACHE_MB to change it",
+                    ));
                     if ui
                         .small_button(self.t("清理", "Clear"))
                         .on_hover_text(self.t(

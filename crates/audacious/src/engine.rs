@@ -1853,20 +1853,99 @@ fn transcode_cache_dir() -> PathBuf {
     std::env::temp_dir().join("audacious-rs-ffmpeg")
 }
 
-/// 顺手清掉 7 天前的转码缓存，别把临时目录塞满。
+/// 缓存目录容量上限：默认 2 GB，可用 `AUDACIOUS_TRANSCODE_CACHE_MB` 改。
+///
+/// 为什么要上限：一张 APE 专辑转出来就是 200~300MB，光靠"7 天过期"挡不住——
+/// 连着听十几张专辑就能把 `%TEMP%` 撑爆（Windows 上还会拖慢磁盘清理）。
+pub fn transcode_cache_limit() -> u64 {
+    std::env::var("AUDACIOUS_TRANSCODE_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1_048_576))
+        .unwrap_or(2048 * 1_048_576)
+}
+
+/// 挑出该删的：按修改时间从旧到新删，直到总量降到上限以内。
+/// 抽成纯函数，单测里直接喂 (路径, 大小, 时间) 验，不碰真实磁盘。
+///
+/// 永远保留最新的一份——单个文件本身就可能比上限还大（一整张 APE 专辑转出来 300MB），
+/// 按上限一路删会把刚转完的那个删掉，预热就白转了。
+fn plan_evictions(mut files: Vec<(PathBuf, u64, std::time::SystemTime)>, limit: u64) -> Vec<PathBuf> {
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit || files.is_empty() {
+        return Vec::new();
+    }
+    files.sort_by_key(|f| f.2);
+    let evictable = files.len() - 1;
+    let mut out = Vec::new();
+    for (i, (path, size, _)) in files.into_iter().enumerate() {
+        if total <= limit || i >= evictable {
+            break;
+        }
+        out.push(path);
+        total = total.saturating_sub(size);
+    }
+    out
+}
+
+/// 清缓存目录：先删 7 天前的，再按 LRU 把总量压到上限以内。
 pub fn cleanup_transcode_cache() {
     let dir = transcode_cache_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     let now = std::time::SystemTime::now();
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("part") {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
         let Ok(modified) = meta.modified() else { continue };
         if matches!(now.duration_since(modified), Ok(age) if age > Duration::from_secs(7 * 24 * 3600)) {
             let _ = std::fs::remove_file(entry.path());
+            continue;
         }
+        files.push((entry.path(), meta.len(), modified));
     }
+    enforce_cache_limit_with(files, transcode_cache_limit());
+}
+
+/// 只看容量上限的那一半（每次转码完成后调一次，单次 read_dir）。
+fn enforce_cache_limit() {
+    let dir = transcode_cache_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || entry.path().extension().and_then(|e| e.to_str()) == Some("part") {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else { continue };
+        files.push((entry.path(), meta.len(), modified));
+    }
+    enforce_cache_limit_with(files, transcode_cache_limit());
+}
+
+fn enforce_cache_limit_with(files: Vec<(PathBuf, u64, std::time::SystemTime)>, limit: u64) {
+    let victims = plan_evictions(files, limit);
+    if victims.is_empty() {
+        return;
+    }
+    for path in &victims {
+        let _ = std::fs::remove_file(path);
+    }
+    log::info!(
+        "转码缓存超上限（{} MB），按最久未用清掉 {} 个",
+        limit / 1_048_576,
+        victims.len()
+    );
 }
 
 /// 加列表后的预热：`.ape/.wv` 这类要先转码的文件在后台先转一遍，
@@ -1964,6 +2043,62 @@ pub fn warm_transcode_cancel() -> usize {
     removed
 }
 
+/// 正在前台（用户点的那一首）转码的数量。预热 worker 看到它就停手，
+/// 把 CPU / 磁盘留给起播——大目录铺开预热时，用户点哪首不必等后台转完。
+static WARM_FOREGROUND: AtomicU64 = AtomicU64::new(0);
+
+/// 前台转码保护：构造时抬旗，析构时落旗，转码失败提前 return 也不会漏。
+struct ForegroundGuard;
+
+impl ForegroundGuard {
+    fn new() -> Self {
+        WARM_FOREGROUND.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        WARM_FOREGROUND.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 起播插队：把这首提到待转队首（已在队列里就挪到队首，没排过就补一个）。
+/// 返回是否成功插队（不需要 ffmpeg / 已经有缓存 / 文件不在 → false）。
+pub fn warm_transcode_boost(path: &Path) -> bool {
+    if !needs_ffmpeg(path) || !path.is_file() || transcode_cached(path) {
+        return false;
+    }
+    let mut inserted = false;
+    {
+        let mut q = warm_queue_lock();
+        if let Some(pos) = q.iter().position(|p| p == path) {
+            let p = q.remove(pos).unwrap_or_else(|| path.to_path_buf());
+            q.push_front(p);
+        } else {
+            q.push_front(path.to_path_buf());
+            inserted = true;
+        }
+    }
+    if inserted {
+        warm_set(|j| j.total += 1);
+    }
+    warm_set(|j| j.pending = warm_queue_lock().len());
+    log::info!("预热插队：{}", path.display());
+    warm_arm();
+    true
+}
+
+/// 正在前台转码时，预热让路（队列为空就直接返回，不会白等）。
+fn warm_wait_foreground() {
+    while WARM_FOREGROUND.load(Ordering::SeqCst) > 0 {
+        if warm_queue_lock().is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// 起一个 worker 把队列里的转完。已有 worker 时直接返回。
 fn warm_arm() {
     if WARM_RUNNING.swap(true, Ordering::SeqCst) {
@@ -1977,8 +2112,15 @@ fn warm_arm() {
         .name("transcode-warm".into())
         .spawn(|| {
             loop {
+                // 用户点了某一首就在前台转，后台先让开
+                warm_wait_foreground();
                 let next = warm_queue_lock().pop_front();
                 let Some(path) = next else { break };
+                // 起播抢先转完了 / 别处已经转好：别重复烧一遍 CPU
+                if transcode_cached(&path) {
+                    warm_set(|j| j.done += 1);
+                    continue;
+                }
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -2216,6 +2358,8 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
         started.elapsed().as_secs_f64(),
         size as f64 / 1_048_576.0
     );
+    // 每转完一个就压一次上限：大目录一路转下去不会先把盘塞满再说
+    enforce_cache_limit();
     Ok(out)
 }
 
@@ -2238,6 +2382,9 @@ fn open_range_with_fallback(
             }
         }
     }
+    // 用户点到的这一首要马上出声：先在预热队列里插队，再让后台预热让开 CPU
+    warm_transcode_boost(path);
+    let _foreground = ForegroundGuard::new();
     let wav = transcode(path)?;
     let src = SymSource::open_range(&wav, start, end)?;
     Ok((src, wav, true))
@@ -2637,5 +2784,34 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q.pop_front().unwrap(), ape);
         assert_eq!(q.pop_front().unwrap(), wv);
+    }
+
+    /// 容量上限按 LRU 淘汰：先删最久没用的，删到够用就停，不超额删。
+    #[test]
+    fn plan_evictions_drops_oldest_until_under_limit() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let f = |name: &str, mb: u64, age: u64| {
+            (
+                PathBuf::from(format!("/cache/{name}.flac")),
+                mb * 1_048_576,
+                t0 + Duration::from_secs(age * 60),
+            )
+        };
+        // 4 个各 10MB，上限 25MB：删最旧的 2 个正好 20MB
+        let files = vec![f("b", 10, 2), f("a", 10, 0), f("d", 10, 9), f("c", 10, 5)];
+        let victims = plan_evictions(files.clone(), 25 * 1_048_576);
+        assert_eq!(
+            victims,
+            vec![PathBuf::from("/cache/a.flac"), PathBuf::from("/cache/b.flac")],
+            "只该删最旧的两个"
+        );
+        // 总量刚好等于上限：不删
+        assert!(plan_evictions(files.clone(), 40 * 1_048_576).is_empty());
+        // 上限够大：不删
+        assert!(plan_evictions(files.clone(), 1_024 * 1_048_576).is_empty());
+        // 单个文件就超上限：也要留着（最新的那份是刚转完的）
+        let solo = vec![f("only", 300, 0)];
+        assert!(plan_evictions(solo, 8 * 1_048_576).is_empty());
     }
 }

@@ -195,6 +195,13 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
             }))
         }
         "warm-stop" => Response::ok(json!(crate::engine::warm_transcode_cancel())),
+        // 起播插队 / 手工把某个文件提到队首，脚本验优先级用
+        "warm-boost" => match req.arg_str(0) {
+            Some(path) => Response::ok(json!(crate::engine::warm_transcode_boost(
+                &PathBuf::from(path)
+            ))),
+            None => Response::err("warm-boost 需要文件路径"),
+        },
         "playlist-remove" => match req.arg_u64(0) {
             Some(one_based) => {
                 let idx = one_based.saturating_sub(1) as usize;

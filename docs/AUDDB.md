@@ -255,6 +255,35 @@ UI 与 IPC：
 （+集成 4/4/5）、audacious-rs 27 passed / 1 ignored（新增的那条预热队列单测）。
 
 
+## v5.44.5：起播插队 + 缓存按 LRU 压上限
+
+上一版的队列是严格 FIFO：拖一张 20 轨专辑进来，用户点第 15 首，后台还在从头顺着转，
+点中的那首排在队尾。这版补两件事。
+
+**起播插队**
+
+- `warm_transcode_boost(path)`：把这首先提到队首（已在队里就挪到队首，没排过就补一个）。
+- 真正起播时除了插队还抬一个前台计数（`WARM_FOREGROUND` + `ForegroundGuard`），
+  预热 worker 每取下一个任务前先 `warm_wait_foreground()`——用户点的那首在前台转的时候，
+  后台不抢 CPU / 磁盘。队列空了就直接返回，不会白等。
+- worker 每转一个前先问 `transcode_cached()`：前台已经转好的直接跳过，不重复烧一遍。
+- 坏处是插队后那首还在队列里会被 worker 再看到一次，靠上面这条跳过兜住；`.part` 与原子改名不变。
+
+**缓存上限（LRU）**
+
+- 以前只有「7 天过期」，挡不住大专辑：一张 APE 专辑转出来 200~300MB，十几张就能把 `%TEMP%` 撑爆。
+- 现在每转完一个就 `enforce_cache_limit()`：按 mtime 从旧到新删，直到总量回到上限以内。
+  上限默认 2 GB，用 `AUDACIOUS_TRANSCODE_CACHE_MB` 调。
+- **永远保留最新一份**：单个文件本身可能就比上限大（一整张专辑），一路按上限删会把刚转完的删掉，
+  预热等于白转。淘汰逻辑抽成纯函数 `plan_evictions()`，单测直接喂 (路径, 大小, 时间)。
+- 设置页那行改成 `转码缓存 N 个文件 · X / 2048.0 MB`，悬停说明上限与调法。
+
+**验收**：`scripts/verify_warm_queue.sh` 扩到 8 条断言——连发不丢、峰值排队、全部落缓存、
+收尾一致、`warm-boost` 让队尾那首插到 `track2/track3` 前面（实测顺序 `track1 → track4 → track2 → track3`）、
+`warm-stop` 清队列、8MB 上限下转 4 个压不动的噪声文件只剩最新 1 个、日志出现「转码缓存超上限」。全过。
+`verify_auddb.sh` 仍 35/0；`cargo test --release`：audacious-rs 28 passed / 1 ignored（新增 LRU 单测）。
+
+
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；
