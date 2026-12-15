@@ -5659,6 +5659,7 @@ impl App {
             let probe = plugin.clone();
             let logger = name.clone();
             let local_path = entry.path.to_string_lossy().to_string();
+            let entry_path = local_path.clone();
             let title = title.clone();
             let artist = artist.clone();
             let album = entry.display_album();
@@ -5696,6 +5697,14 @@ impl App {
                         text.chars().count(),
                         started.elapsed().as_secs()
                     );
+                    // 顺手存一份同名 .lrc：下次开播直接走本地，也方便别的播放器读
+                    if text.contains('[') {
+                        if let Some(lrc) =
+                            audcore::tags::write_lyric(std::path::Path::new(&entry_path), &text)
+                        {
+                            log::info!("歌词已写回 {}", lrc.display());
+                        }
+                    }
                     return Ok((text, name));
                 }
                 Ok(Err(err)) => {

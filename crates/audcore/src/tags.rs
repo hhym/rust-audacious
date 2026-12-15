@@ -119,6 +119,25 @@ pub fn read_lyric(path: &Path) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// 把歌词写成同目录同名 `.lrc`（UTF-8）。已有非空 `.lrc` 时不动它，返回 None。
+pub fn write_lyric(path: &Path, text: &str) -> Option<std::path::PathBuf> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lrc = path.with_extension("lrc");
+    if let Ok(existing) = std::fs::read_to_string(&lrc) {
+        if !existing.trim().is_empty() {
+            return None;
+        }
+    }
+    let mut body = text.to_string();
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    std::fs::write(&lrc, body).ok()?;
+    Some(lrc)
+}
+
 fn format_from_ext(path: &Path) -> String {
     let ext = path
         .extension()
