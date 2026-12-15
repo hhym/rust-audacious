@@ -283,6 +283,11 @@ UI 与 IPC：
 `warm-stop` 清队列、8MB 上限下转 4 个压不动的噪声文件只剩最新 1 个、日志出现「转码缓存超上限」。全过。
 `verify_auddb.sh` 仍 35/0；`cargo test --release`：audacious-rs 28 passed / 1 ignored（新增 LRU 单测）。
 
+Windows 真机（5.44.5 包，`DDB_ENGINE=1`、ffmpeg 在 PATH）：`audtool 5.44.5`；`zhang.ape` 258.333s
+直接在播（`APE · FFmpeg`，3 秒后位置 2.49s）；`tone10.mp3` 显示 `MP3 · ddb`；日志
+`预热转码入队：1 个文件（队列 1）` → `FFmpeg 转码完成（6.8s，缓存 27.8 MB）` → `预热转码队列已清空`。
+
+
 
 ## 没做到的（下一轮）
 
