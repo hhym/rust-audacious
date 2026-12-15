@@ -267,6 +267,7 @@ pub struct App {
     lyric_key: String,
     lyric_state: LyricState,
     lyric_rx: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
+    lyric_prefetch_at: Option<std::time::Instant>,
     /// 本地曲目歌词预取：开播就在后台问一次插件，标签页打开时直接给结果
     lyric_prefetch_rx: Option<std::sync::mpsc::Receiver<(String, Result<(String, String), String>)>>,
     lyric_cached_key: String,
@@ -420,6 +421,7 @@ impl App {
             lyric_state: LyricState::Idle,
             lyric_rx: None,
             lyric_prefetch_rx: None,
+            lyric_prefetch_at: None,
             lyric_cached_key: String::new(),
             lyric_cache: std::collections::HashMap::new(),
             lyric_source: String::new(),
@@ -2828,6 +2830,10 @@ impl App {
         }
         for item in self.liked.items() {
             let Some(path) = &item.path else { continue };
+            let text = path.to_string_lossy();
+            if text.trim().is_empty() || text.starts_with("http://") || text.starts_with("https://") {
+                continue;
+            }
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -3154,6 +3160,7 @@ impl App {
             match rx.try_recv() {
                 Ok((key, out)) => {
                     self.lyric_prefetch_rx = None;
+                    self.lyric_prefetch_at = None;
                     match &out {
                         Ok((text, source)) => {
                             let head: String = text.chars().take(60).collect();
@@ -3172,6 +3179,7 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.lyric_prefetch_rx = None;
+                    self.lyric_prefetch_at = None;
                 }
             }
         }
@@ -3184,9 +3192,16 @@ impl App {
                             let plugins = self.lyric_plugin();
                             if !plugins.is_empty() {
                                 self.lyric_cached_key = key.clone();
+                                log::info!(
+                                    "歌词预取启动 {}（候选插件 {} 个：{}）",
+                                    key,
+                                    plugins.len(),
+                                    plugins.iter().map(|p| p.name()).collect::<Vec<_>>().join("、")
+                                );
                                 let entry = entry.clone();
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 self.lyric_prefetch_rx = Some(rx);
+                                self.lyric_prefetch_at = Some(std::time::Instant::now());
                                 std::thread::spawn(move || {
                                     let out = Self::fetch_local_lyric(&entry, &plugins);
                                     let _ = tx.send((key, out));
@@ -5641,38 +5656,133 @@ impl App {
         let mut last = String::new();
         for plugin in plugins {
             let name = plugin.name();
-            // 有的歌词插件（LRCLib）自己给曲库条目算了 id，认不出文件路径：
-            // 先问一遍它的曲库，按标题把 id 换成它能查的那个
-            let plugin_id = Self::plugin_local_id(plugin, &title).unwrap_or_else(|| {
-                entry.path.to_string_lossy().to_string()
-            });
-            let item = serde_json::json!({
-                "id": plugin_id,
-                "path": entry.path.to_string_lossy(),
-                "title": title,
-                "artist": artist,
-                "album": entry.display_album(),
-                "duration": entry.length,
-                "source": "local",
-            });
-            let found = plugin
-                .lyric(&item)
-                .map_err(|e| e.to_string())
-                .and_then(|value| {
-                    extract_lyric_text(&value)
-                        .filter(|text| !text.trim().is_empty())
-                        .ok_or_else(|| "没有返回歌词".to_string())
+            let probe = plugin.clone();
+            let logger = name.clone();
+            let local_path = entry.path.to_string_lossy().to_string();
+            let title = title.clone();
+            let artist = artist.clone();
+            let album = entry.display_album();
+            let length = entry.length;
+            let (tx, rx) = std::sync::mpsc::channel();
+            // 找 id 和取词都可能卡住（插件跑 helper、连不上网），整段放进线程限时等
+            std::thread::spawn(move || {
+                let id = Self::plugin_local_id(&probe, &title).unwrap_or_else(|| local_path.clone());
+                log::info!("歌词插件 {logger} 用 id={id} 取词");
+                let item = serde_json::json!({
+                    "id": id,
+                    "path": local_path,
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "duration": length,
+                    "source": "local",
                 });
-            match found {
-                Ok(text) => return Ok((text, name)),
-                Err(err) => last = format!("{name}：{err}"),
+                let out = probe
+                    .lyric(&item)
+                    .map_err(|e| e.to_string())
+                    .and_then(|value| {
+                        extract_lyric_text(&value)
+                            .filter(|text| !text.trim().is_empty())
+                            .ok_or_else(|| "没有返回歌词".to_string())
+                    });
+                let _ = tx.send(out);
+            });
+            let started = std::time::Instant::now();
+            match rx.recv_timeout(std::time::Duration::from_secs(90)) {
+                Ok(Ok(text)) => {
+                    log::info!(
+                        "歌词插件 {} 给词了：{} 字符（{} 秒）",
+                        name,
+                        text.chars().count(),
+                        started.elapsed().as_secs()
+                    );
+                    return Ok((text, name));
+                }
+                Ok(Err(err)) => {
+                    log::info!(
+                        "歌词插件 {} 没给词：{}（{} 秒）",
+                        name,
+                        err,
+                        started.elapsed().as_secs()
+                    );
+                    last = format!("{name}：{err}");
+                }
+                Err(_) => {
+                    log::info!("歌词插件 {} 超时（90s）", name);
+                    last = format!("{name}：超时");
+                }
             }
         }
         Err(format!("本地没有歌词，歌词插件也没查到（{last}）"))
     }
 
+    /// 插件 id 缓存：LRCLib 的 helper 一跑就是十几秒（Go 输出 1600+ 行、JS 逐行读），
+    /// 同一首歌重复开播不能再算一遍，算过的存盘复用。
+    fn plugin_id_cache_path() -> std::path::PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(audcore::APP_NAME)
+            .join("local")
+            .join("plugin-ids.json")
+    }
+
+    fn plugin_id_cache()
+    -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, String>>,
+        > = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            let map = std::fs::read_to_string(Self::plugin_id_cache_path())
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            std::sync::Mutex::new(map)
+        })
+    }
+
+    fn plugin_id_cached(plugin: &str, title: &str) -> Option<String> {
+        let key = format!("{plugin}｜{title}");
+        Self::plugin_id_cache().lock().ok()?.get(&key).cloned()
+    }
+
+    fn plugin_id_remember(plugin: &str, title: &str, id: &str) {
+        let key = format!("{plugin}｜{title}");
+        let Ok(mut map) = Self::plugin_id_cache().lock() else { return };
+        map.insert(key, id.to_string());
+        let path = Self::plugin_id_cache_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string(&*map) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
     /// 在插件的曲库里按标题找它自己的 id（LRCLib 的 helper 会给每个文件算一个 hash id）。
     fn plugin_local_id(plugin: &audplugins::OnlinePlugin, title: &str) -> Option<String> {
+        let plugin_name = plugin.name();
+        if let Some(id) = Self::plugin_id_cached(&plugin_name, title) {
+            return Some(id);
+        }
+        let found = Self::plugin_local_id_lookup(plugin, title);
+        if let Some(id) = &found {
+            Self::plugin_id_remember(&plugin_name, title, id);
+        }
+        found
+    }
+
+    fn plugin_local_id_lookup(plugin: &audplugins::OnlinePlugin, title: &str) -> Option<String> {
+        // 先用插件自己的搜索：首页只给前 100 条，1658 首的曲库按首页找基本找不到
+        if plugin.supports("search") {
+            if let Ok(tracks) = plugin.search_tracks(title, 1) {
+                let exact = tracks
+                    .iter()
+                    .find(|t| t["title"].as_str().unwrap_or("") == title);
+                if let Some(id) = exact.or(tracks.first()).and_then(|t| t["id"].as_str()) {
+                    return Some(id.to_string());
+                }
+            }
+        }
         if !plugin.supports_home() {
             return None;
         }

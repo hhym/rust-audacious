@@ -861,7 +861,7 @@ fn native_spawn(
     let Some(program) = resolve_program(&dir, &patterns, &command) else {
         return Err(js_err(format!("host.spawn: 插件没有启动 {command} 的权限")));
     };
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(&program);
     for arg in list {
         cmd.arg(arg.as_str().unwrap_or_default());
     }
@@ -873,6 +873,7 @@ fn native_spawn(
         .spawn()
         .map_err(|e| js_err(format!("host.spawn: {e}")))?;
     let mut child = child;
+    log::info!("插件子进程已启动：{}（pid {}）", program.display(), child.id());
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -938,9 +939,10 @@ fn native_spawn_read_line(
         }
     };
     match read {
-        // 进程正常结束（EOF）：按约定给空串，插件那边 `while ((line = await p.readLine()))` 才能收尾；
-        // 抛异常会让一整个「读索引」流程被判失败
-        Ok(0) => Ok(boa_engine::JsValue::from(boa_engine::JsString::from(""))),
+        // 进程正常结束（EOF）：必须给 null，插件惯用 `if (line === null || line === undefined) break;`
+        // 收尾。给空串会让这类循环永远读下去（空串既不是 null 也不是 undefined），
+        // JS 线程被微任务占死，宿主只能等到超时——LRCLib 取词卡死就是这么来的。
+        Ok(0) => Ok(boa_engine::JsValue::null()),
         Ok(_) => Ok(boa_engine::JsValue::from(boa_engine::JsString::from(
             line.trim_end_matches(['\n', '\r']).to_string(),
         ))),
@@ -1233,9 +1235,16 @@ fn http_request(config_json: &str) -> String {
     let timeout = cfg["timeout"].as_u64().unwrap_or(20_000);
     builder = builder.timeout(std::time::Duration::from_millis(timeout.min(60_000)));
 
+    let started = std::time::Instant::now();
     match builder.send() {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            let ms = started.elapsed().as_millis();
+            if ms >= 3000 || status >= 400 {
+                log::info!("插件请求 {method} {url} → {status}，{ms}ms");
+            } else {
+                log::debug!("插件请求 {method} {url} → {status}，{ms}ms");
+            }
             let final_url = resp.url().to_string();
             // 同名头（尤其 Set-Cookie）可能有多条，用换行拼起来，JS 侧 getSetCookie() 再拆开
             let mut headers = serde_json::Map::new();
@@ -1270,7 +1279,13 @@ fn http_request(config_json: &str) -> String {
             })
             .to_string()
         }
-        Err(err) => serde_json::json!({ "error": err.to_string() }).to_string(),
+        Err(err) => {
+            log::warn!(
+                "插件请求 {method} {url} 失败（{}ms）：{err}",
+                started.elapsed().as_millis()
+            );
+            serde_json::json!({ "error": err.to_string() }).to_string()
+        }
     }
 }
 
@@ -2375,7 +2390,6 @@ mod spawn_tests {
     fn spawn_pipes_roundtrip() {
         #[cfg(unix)]
         {
-            use std::io::Write;
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("audplugins-pipe-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&dir);
@@ -2403,7 +2417,42 @@ mod spawn_tests {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+
+    /// 回归：EOF 必须返回 null。曾返回空串，LRCLib 这类
+    /// `if (line === null || line === undefined) break;` 的插件会死循环等不到收尾。
+    #[test]
+    fn spawn_read_line_returns_null_at_eof() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("audplugins-eof-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let helper = dir.join("once.sh");
+            std::fs::write(&helper, "#!/bin/sh\necho hello\n").unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            set_process_policy(dir.clone(), vec!["once.sh".to_string()]);
+            let mut ctx = new_context();
+            let got = ctx
+                .eval(Source::from_bytes(
+                    r#"
+                    var id = __spawn(JSON.stringify({command: "once.sh", args: []}));
+                    var first = __spawnReadLine(id, 0);
+                    var second = __spawnReadLine(id, 0);
+                    __spawnWait(id);
+                    String(first) + "|" + String(second);
+                    "#,
+                ))
+                .expect("read to EOF")
+                .to_string(&mut ctx)
+                .unwrap()
+                .to_std_string_escaped();
+            assert_eq!(got, "hello|null", "EOF 必须给 null，实际 = {got}");
+            set_process_policy(std::path::PathBuf::new(), Vec::new());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
+// -------------------------------------------------------------- 电台 / 直播
 // -------------------------------------------------------------- 电台 / 直播
 
 /// 打开一个直播流，返回一直在读的响应体（不落缓存、不限总时长）。

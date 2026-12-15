@@ -441,23 +441,55 @@ pub fn write_index(tracks: &[LocalTrack]) -> std::io::Result<usize> {
         .join(audcore::APP_NAME)
         .join("local")
         .join("index.json");
-    let rows: Vec<Value> = tracks
-        .iter()
-        .map(|track| {
-            let path = track.path.to_string_lossy().to_string();
-            let (title, artist) = split_title_artist(&track.title, &track.artist);
+    // 曲库来自"播放列表里的本地文件 + 喜欢"，队列一旦只剩几首就会把整张表写没，
+    // 所以这里做增量合并：旧表里还存在的文件保留，新的一批覆盖同路径的旧行。
+    let mut merged: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    if let Ok(text) = std::fs::read_to_string(&file) {
+        if let Ok(old) = serde_json::from_str::<Value>(&text) {
+            let old_rows = match old.get("tracks").and_then(|v| v.as_array()) {
+                Some(rows) => rows.clone(),
+                // 兼容更早的裸数组格式
+                None => old.as_array().cloned().unwrap_or_default(),
+            };
+            for mut row in old_rows {
+                let Some(path) = row.get("path").and_then(|v| v.as_str()) else { continue };
+                if path.trim().is_empty() || !Path::new(path).is_file() {
+                    continue;
+                }
+                let path = path.to_string();
+                // 早期版本把时长写成秒；LRC Lib 插件按毫秒读（它会 /1000 再请求），
+                // 秒值会被算成 0 秒，LRCLib 直接回 400。这里把老表就地换算成毫秒。
+                let ms = row.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+                if ms > 0 && ms < 7_200 {
+                    row["duration"] = serde_json::json!(ms * 1000);
+                }
+                merged.insert(path, row);
+            }
+        }
+    }
+    for track in tracks {
+        let path = track.path.to_string_lossy().to_string();
+        // 在线条目的 path 是 http 链接，空路径多半是没地址的条目，都不该进这张本地表
+        if path.trim().is_empty() || path.starts_with("http://") || path.starts_with("https://") {
+            continue;
+        }
+        let (title, artist) = split_title_artist(&track.title, &track.artist);
+        merged.insert(
+            path.clone(),
             json!({
                 "id": path,
                 "path": path,
                 "title": title,
                 "artist": artist,
                 "album": track.album,
-                // helper 侧 duration 是 int64（秒），带小数会被 Go 判成类型错误
-                "duration": track.length.unwrap_or(0.0).round() as i64,
+                // 时长按毫秒写（int64）：LRCLib 的 helper 原样透传这张表，插件再除 1000 去查，
+                // 写成秒会被当成 0 秒，取词第一步就被 LRCLib 判 400
+                "duration": (track.length.unwrap_or(0.0) * 1000.0).round() as i64,
                 "cover": "",
-            })
-        })
-        .collect();
+            }),
+        );
+    }
+    let rows: Vec<Value> = merged.into_values().collect();
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }

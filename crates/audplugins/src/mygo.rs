@@ -497,6 +497,12 @@ fn mygo_context_parts_with_limit(
         .join(audcore::APP_NAME)
         .join("mygo-data")
         .join(&manifest.id);
+    // 插件把 dataDir 当自己的家目录，还会按 `dataDir/../../local/index.json` 这种相对路径
+    // 找宿主的数据（LRCLib 就是这么定位 local/index.json 的）。目录不先建出来，
+    // 路径里的 `..` 就没法穿透，插件会以为「本地库不存在」而一首歌都查不到。
+    if let Err(err) = std::fs::create_dir_all(&data_dir) {
+        log::warn!("插件数据目录创建失败 {}：{err}", data_dir.display());
+    }
 
     let locale = load_locale(dir);
     let platform = match platform_name() {
