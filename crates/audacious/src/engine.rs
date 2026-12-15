@@ -2043,6 +2043,43 @@ pub fn warm_transcode_cancel() -> usize {
     removed
 }
 
+/// 这个文件还在预热队列里等着吗？（右键菜单据此决定是否给「取消预热」）
+pub fn warm_queued(path: &Path) -> bool {
+    warm_queue_lock().iter().any(|p| p == path)
+}
+
+/// 只取消一个文件（清整队是 `warm_transcode_cancel`）：删错了专辑、单曲嫌吵时用。
+/// 返回是否真的从队列里摘掉了一个；正在转的那一个不受影响。
+pub fn warm_cancel_path(path: &Path) -> bool {
+    let removed = {
+        let mut q = warm_queue_lock();
+        let before = q.len();
+        q.retain(|p| p != path);
+        before - q.len()
+    };
+    if removed == 0 {
+        return false;
+    }
+    let pending = warm_queue_lock().len();
+    warm_set(|j| j.pending = pending);
+    log::info!(
+        "预热转码取消单条：{}（队列剩 {pending}）",
+        path.display()
+    );
+    true
+}
+
+/// 从失败清单里摘掉某条（重试前先清掉旧记录，转成功就不会再出现）。
+pub fn drop_transcode_failure(path: &Path) -> bool {
+    let mut guard = match TRANSCODE_FAILS.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let before = guard.len();
+    guard.retain(|f| f.path != path.display().to_string());
+    before != guard.len()
+}
+
 /// 正在前台（用户点的那一首）转码的数量。预热 worker 看到它就停手，
 /// 把 CPU / 磁盘留给起播——大目录铺开预热时，用户点哪首不必等后台转完。
 static WARM_FOREGROUND: AtomicU64 = AtomicU64::new(0);

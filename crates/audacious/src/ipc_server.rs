@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use audcore::ipc::{Response, Request, port_file, DEFAULT_PORT};
 use audcore::plugin;
@@ -215,6 +215,18 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
             crate::engine::clear_transcode_failures()
         )),
         // 让播放器把「转码失败」窗口弹出来（截图 / 手不方便点时用）
+        // 单条取消 / 失败条目重试
+        "warm-cancel" => {
+            let p = req.arg_str(0).unwrap_or_default();
+            Response::ok(json!(crate::engine::warm_cancel_path(Path::new(&p))))
+        }
+        "warm-retry" => {
+            let p = req.arg_str(0).unwrap_or_default();
+            let path = Path::new(&p);
+            let dropped = crate::engine::drop_transcode_failure(path);
+            crate::engine::warm_transcode_start(vec![path.to_path_buf()]);
+            Response::ok(json!(dropped))
+        }
         "failures" | "open-failures" => {
             crate::engine::request_open_failures();
             Response::ok(json!(true))

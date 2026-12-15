@@ -1667,6 +1667,25 @@ impl App {
                             menu_action = Some((index, MenuAction::MoveDown));
                             ui.close_menu();
                         }
+                        // 只在这个文件确实排队等着转时才给这一项，免得点了没反应
+                        let queued = self
+                            .playlist
+                            .entries
+                            .get(index)
+                            .map(|e| crate::engine::warm_queued(std::path::Path::new(&e.path)))
+                            .unwrap_or(false);
+                        if queued
+                            && ui
+                                .button(self.t("取消预热", "Cancel pre-cache"))
+                                .on_hover_text(self.t(
+                                    "把这个文件从预热队列里摘掉，别的接着转",
+                                    "Drop just this one from the queue",
+                                ))
+                                .clicked()
+                        {
+                            menu_action = Some((index, MenuAction::CancelWarm));
+                            ui.close_menu();
+                        }
                     });
                 }
             });
@@ -1729,6 +1748,16 @@ impl App {
                         } else {
                             self.toast("这首歌已经在喜欢里了");
                         }
+                    }
+                }
+                MenuAction::CancelWarm => {
+                    match self.playlist.entries.get(index) {
+                        Some(e)
+                            if crate::engine::warm_cancel_path(std::path::Path::new(&e.path)) =>
+                        {
+                            self.toast("已取消这首歌的预热");
+                        }
+                        _ => self.toast("这首歌已经不在预热队列里了"),
                     }
                 }
                 MenuAction::MoveDown => {
@@ -4315,6 +4344,7 @@ impl App {
     fn failures_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let mut open = self.show_failures;
         let mut clear = false;
+        let mut retry: Option<String> = None;
         egui::Window::new(self.t("转码失败", "Transcode failures"))
             .open(&mut open)
             .default_width(460.0)
@@ -4352,6 +4382,17 @@ impl App {
                                     None => self.t("没跑起来", "did not start").to_string(),
                                 };
                                 ui.label(RichText::new(format!("· {code} · {age}")).small().color(p.dim));
+                                // 文件可能是被临时占用/半拷贝：装好 ffmpeg 或补完文件后能直接重试
+                                if ui
+                                    .small_button(self.t("重试", "Retry"))
+                                    .on_hover_text(self.t(
+                                        "重新排进预热队列，成功就从清单里消失",
+                                        "Queue it again; disappears once it succeeds",
+                                    ))
+                                    .clicked()
+                                {
+                                    retry = Some(f.path.clone());
+                                }
                             });
                             // 报错原文可选中复制，用户贴 issue 直接用
                             ui.add(
@@ -4379,6 +4420,16 @@ impl App {
                     );
                 });
             });
+        if let Some(path) = retry {
+            let pth = std::path::Path::new(&path);
+            crate::engine::drop_transcode_failure(pth);
+            if crate::engine::ffmpeg_path().is_some() {
+                crate::engine::warm_transcode_start(vec![pth.to_path_buf()]);
+                self.toast("已重新排队转码");
+            } else {
+                self.toast("没有可用的 ffmpeg，先装上再重试");
+            }
+        }
         if clear {
             let n = crate::engine::clear_transcode_failures();
             self.toast = Some((format!("已清空 {n} 条转码失败记录"), Instant::now()));
@@ -4617,6 +4668,8 @@ enum MenuAction {
     MoveUp,
     MoveDown,
     Like,
+    /// 只把这个文件从预热队列里摘掉
+    CancelWarm,
 }
 
 /// 列宽：标题占一半弹性宽度，艺人/专辑各占四分之一，其余固定。

@@ -193,6 +193,50 @@ python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] >= 1' "$clea
 python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] == []' "$after" \
   && ok "清空后清单为空" || bad "清空没生效：$after"
 [ "$(field "$stats" failed)" = "0" ] && ok "清空后失败计数跟着归零" || bad "清空后计数还在：$stats"
+
+# ⑥ 重试：清单里的条目点「重试」会先摘掉旧记录再重新排队（还坏就再记一次）
+retry=$(ipc "{\"cmd\":\"warm-retry\",\"args\":[\"$WORK/broken.ape\"]}")
+for i in $(seq 1 200); do
+  s=$(ipc '{"cmd":"warm-status"}')
+  echo "$s" | grep -q '"running":false' && [ "$(field "$s" pending)" = "0" ] && break
+  sleep 0.2
+done
+again=$(ipc '{"cmd":"warm-failures"}')
+echo "  重试返回 $retry，重试后 $again"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["ok"]' "$retry" \
+  && ok "warm-retry 有正常响应（$retry）" || bad "warm-retry 失败：$retry"
+python3 - "$again" <<'PY' && ok "重试真跑了：还是坏文件，所以又被记回清单" || bad "重试没生效：$again"
+import json, sys
+data = json.loads(sys.argv[1])["data"]
+assert len(data) == 1 and data[0]["file"] == "broken.ape", data
+PY
+stop_app
+
+# ⑦ 单条取消：一条在转、三条排队，摘掉中间那条，其余照转
+rm -rf "$WORK/cache/audacious-rs-ffmpeg"
+start_app cancel
+"$BIN/audtool" playlist-clear >/dev/null 2>&1
+for n in 1 2 3 4; do
+  "$BIN/audtool" playlist-add "$WORK/track$n.wv" >/dev/null 2>&1
+done
+sleep 0.5
+dropped=$(ipc "{\"cmd\":\"warm-cancel\",\"args\":[\"$WORK/track3.wv\"]}")
+miss=$(ipc "{\"cmd\":\"warm-cancel\",\"args\":[\"$WORK/nope.wv\"]}")
+for i in $(seq 1 600); do
+  s=$(ipc '{"cmd":"warm-status"}')
+  echo "$s" | grep -q '"running":false' && [ "$(field "$s" pending)" = "0" ] && break
+  sleep 0.2
+done
+echo "  取消 track3 返回 $dropped，取消不存在的返回 $miss"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] is True' "$dropped" \
+  && ok "warm-cancel 摘掉了排队中的 track3" || bad "warm-cancel 没摘掉：$dropped"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] is False' "$miss" \
+  && ok "取消不在队列里的文件返回 false（不报错也不误删）" || bad "取消未知文件的返回值不对：$miss"
+grep -q "预热转码取消单条" "$WORK/cancel.log" && ok "日志里有「预热转码取消单条」" || bad "日志里没有取消记录"
+done_n=$(grep -c "FFmpeg 转码完成：.*track[0-9]\.wv" "$WORK/cancel.log" || true)
+echo "  转完 $done_n 个（应为 3：track1/2/4）"
+[ "$done_n" = "3" ] && ok "其余三条照转，被取消的那条没转" || bad "转完数量不对：$done_n"
+grep -q "转码完成：.*track3\.wv" "$WORK/cancel.log" && bad "track3 居然还是转了" || ok "track3 没被转（取消生效）"
 stop_app
 
 kill "$XPID" 2>/dev/null
