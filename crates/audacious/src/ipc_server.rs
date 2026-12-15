@@ -195,6 +195,30 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
             }))
         }
         "warm-stop" => Response::ok(json!(crate::engine::warm_transcode_cancel())),
+        // 转码失败清单：脚本/设置页都能看是哪几个文件坏了、ffmpeg 报了什么
+        "warm-failures" | "transcode-failures" => {
+            let list: Vec<serde_json::Value> = crate::engine::transcode_failures()
+                .into_iter()
+                .map(|f| {
+                    json!({
+                        "file": f.file,
+                        "path": f.path,
+                        "exit": f.exit,
+                        "reason": f.reason,
+                        "at": f.at,
+                    })
+                })
+                .collect();
+            Response::ok(json!(list))
+        }
+        "warm-failures-clear" => Response::ok(json!(
+            crate::engine::clear_transcode_failures()
+        )),
+        // 让播放器把「转码失败」窗口弹出来（截图 / 手不方便点时用）
+        "failures" | "open-failures" => {
+            crate::engine::request_open_failures();
+            Response::ok(json!(true))
+        }
         // 起播插队 / 手工把某个文件提到队首，脚本验优先级用
         "warm-boost" => match req.arg_str(0) {
             Some(path) => Response::ok(json!(crate::engine::warm_transcode_boost(

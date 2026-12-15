@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 预热队列验收：连发不丢、能停、起播能插队、缓存按 LRU 压上限。
+# 预热队列验收：连发不丢、能停、起播能插队、缓存按 LRU 压上限、失败清单查得到。
 set -u
 BIN="${1:-target/release}"
 WORK=/tmp/warm-e2e
@@ -143,6 +143,56 @@ left=$(ls "$WORK/cache/audacious-rs-ffmpeg"/*.flac 2>/dev/null | wc -l)
 echo "  上限 8MB，转完 4 个噪声文件后剩 $left 个，占用 ${total:-0} B"
 [ "$left" -eq 1 ] && ok "旧缓存被 LRU 淘汰，只留最新那份（剩 $left 个 / 转 4 个）" || bad "淘汰不对（剩 $left 个）"
 grep -q "转码缓存超上限" "$WORK/lru.log" && ok "日志里有「转码缓存超上限」" || bad "日志里没有淘汰记录"
+stop_app
+
+# ⑤ 失败清单：坏文件转失败要能被查到（哪个文件、exit 码、ffmpeg 原话），并且能和好文件一起转
+unset AUDACIOUS_TRANSCODE_CACHE_MB
+rm -rf "$WORK/cache/audacious-rs-ffmpeg"
+# 假 .ape：扩展名进 FFMPEG_EXTS，内容不是音频，ffmpeg 必然非 0 退出
+printf 'not an ape at all\n%.0s' $(seq 1 200) >"$WORK/broken.ape"
+start_app fail
+"$BIN/audtool" playlist-clear >/dev/null 2>&1
+"$BIN/audtool" playlist-add "$WORK/broken.ape" >/dev/null 2>&1
+"$BIN/audtool" playlist-add "$WORK/track1.wv" >/dev/null 2>&1
+for i in $(seq 1 300); do
+  s=$(ipc '{"cmd":"warm-status"}')
+  echo "$s" | grep -q '"running":false' && [ "$(field "$s" pending)" = "0" ] && break
+  sleep 0.2
+done
+s=$(ipc '{"cmd":"warm-status"}')
+echo "  失败案例收尾 $s"
+[ "$(field "$s" failed)" -ge 1 ] && ok "底栏能取到失败条数（failed=$(field "$s" failed)）" || bad "失败没被计数：$s"
+
+fails=$(ipc '{"cmd":"warm-failures"}')
+echo "  失败清单 $fails"
+python3 - "$fails" <<'PY' && ok "失败清单里有 broken.ape、带 exit 码和 ffmpeg 原因" || bad "失败清单不对：$fails"
+import json, sys
+data = json.loads(sys.argv[1])["data"]
+assert isinstance(data, list) and data, data
+item = data[0]
+assert item["file"] == "broken.ape", item
+assert item["path"].endswith("broken.ape"), item
+assert item["exit"] is not None and item["exit"] != 0, item
+assert item["reason"].strip(), item
+assert item["at"] > 0, item
+PY
+
+# 好文件不能因为坏文件在旁边就被记进失败清单
+python3 - "$fails" <<'PY' && ok "好文件没被误记进失败清单" || bad "好文件被误记：$fails"
+import json, sys
+data = json.loads(sys.argv[1])["data"]
+assert all("track1.wv" not in d["file"] for d in data), data
+PY
+
+cleared=$(ipc '{"cmd":"warm-failures-clear"}')
+after=$(ipc '{"cmd":"warm-failures"}')
+stats=$(ipc '{"cmd":"warm-status"}')
+echo "  清空返回 $cleared，之后 $after / $stats"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] >= 1' "$cleared" \
+  && ok "清空返回清掉的条数（$cleared）" || bad "清空返回值不对：$cleared"
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["data"] == []' "$after" \
+  && ok "清空后清单为空" || bad "清空没生效：$after"
+[ "$(field "$stats" failed)" = "0" ] && ok "清空后失败计数跟着归零" || bad "清空后计数还在：$stats"
 stop_app
 
 kill "$XPID" 2>/dev/null

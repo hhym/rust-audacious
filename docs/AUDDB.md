@@ -289,6 +289,40 @@ Windows 真机（5.44.5 包，`DDB_ENGINE=1`、ffmpeg 在 PATH）：`audtool 5.4
 
 
 
+## v5.44.8：转码失败不再是「一个数字」
+
+**问题**：以前 ffmpeg 转码失败只在日志里留一行 `预热转码失败 …`，UI 上只多一个 `失败 1`。
+用户知道「坏了一个」，但不知道**是哪个文件、ffmpeg 说了什么**——大目录里翻不出来，报 issue 也没法贴证据。
+
+**做法**
+
+- 引擎侧记一份失败清单：`TranscodeFailure { file, path, exit, reason, at }`，
+  环形队列上限 20 条（`TRANSCODE_FAIL_CAP`），只存内存不落盘，重启即清。
+- `transcode()` 失败分支里直接 `record_transcode_failure(path, exit_code, stderr_tail)`，
+  所以**预热转码和手动起播转码**失败都会进清单，`reason` 就是 ffmpeg stderr 原文，不做加工。
+- 底栏原来那串 `· 失败 1` 变成可点按钮 `转码失败 1`（强调色）；点开是一个窗口，
+  逐条列出「文件名 · exit N · 几秒前」+ 报错原文（可选中复制，悬停看完整路径）。
+  窗口在队列转完之后**仍然保留**——用户回头找的时候才是它有用的时候。
+- 设置页那行预热进度也随之保留：转完从「后台预热」变成「上次预热 1/1 · 失败 1」，
+  旁边就是「查看失败」；「停止预热」在空闲时置灰，不再是个能点但没用的按钮。
+- 失败条数统一取自清单长度（`warm_queue_stats()` 不再读 `WarmJob.failed`），
+  所以「清空记录」之后底栏和设置页的数字会一起归零。
+
+**IPC**（脚本 / 截图用）
+
+- `{"cmd":"warm-failures"}`（别名 `transcode-failures`）→ `[{file,path,exit,reason,at}]`，新的在前。
+- `{"cmd":"warm-failures-clear"}` → 清掉的条数。
+- `{"cmd":"open-failures"}` → 让播放器把失败窗口弹出来（省得用鼠标点）。
+
+**验收**：`scripts/verify_warm_queue.sh` 扩到 14 条断言，新增 6 条走真实失败路径——
+拿一个扩展名是 `.ape`、内容是文本的假文件（`ffmpeg: Invalid data found when processing input`），
+断言「底栏能取到失败条数」「清单里有 broken.ape、带非 0 exit 码和 ffmpeg 原话」
+「好文件没被误记进失败清单」「清空返回条数、清空后清单为空、失败计数跟着归零」。全过。
+`verify_auddb.sh` 仍 35/0；`cargo test --release`：audacious-rs 29 passed / 1 ignored
+（新增 `push_failure_keeps_newest_and_caps`：新的排最前、超上限挤掉最老的）。
+
+
+
 ## 没做到的（下一轮）
 
 - **`.ape` / `.wv` 仍是 ffmpeg 兜底，不是原生解码**：没有 ffmpeg 的机器上这两种格式还是打不开；

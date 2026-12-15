@@ -136,6 +136,8 @@ pub struct App {
     show_eq: bool,
     show_plugins: bool,
     show_about: bool,
+    /// 转码失败清单窗口（底栏「失败 J」或设置页点开）
+    show_failures: bool,
     toast: Option<(String, Instant)>,
     /// 需要用户确认的错误弹窗：标题 + 正文（正文可选中复制）
     error_dialog: Option<(String, String)>,
@@ -344,6 +346,7 @@ impl App {
             show_eq: false,
             show_plugins: false,
             show_about: false,
+            show_failures: false,
             error_dialog: None,
             toast: None,
             port,
@@ -1022,6 +1025,9 @@ impl eframe::App for App {
         if crate::engine::take_open_settings_request() {
             self.show_settings = true;
         }
+        if crate::engine::take_open_failures_request() {
+            self.show_failures = true;
+        }
 
         if self.config.mini {
             self.mini_ui(ctx, &p);
@@ -1039,6 +1045,7 @@ impl eframe::App for App {
         self.plugins_ui(ctx, &p);
         self.search_ui(ctx, &p);
         self.about_ui(ctx, &p);
+        self.failures_ui(ctx, &p);
         self.error_dialog_ui(ctx, &p);
         if let Some(msg) = self.login.ui(ctx, &p, self.has_cjk) {
             self.toast(msg);
@@ -1371,10 +1378,30 @@ impl App {
                         if wpending > 0 {
                             text.push_str(&format!("（{} {}）", self.t("排队", "queued"), wpending));
                         }
-                        if wfailed > 0 {
-                            text.push_str(&format!("· {} {}", self.t("失败", "failed"), wfailed));
-                        }
                         ui.label(RichText::new(text).small().color(p.dim));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(400));
+                    }
+                    // 失败不能只在「正在预热」时露出来：队列转完了才是用户回头找的时候
+                    if wfailed > 0 {
+                        ui.add_space(10.0);
+                        if ui
+                            .small_button(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    self.t("转码失败", "transcode failed"),
+                                    wfailed
+                                ))
+                                .small()
+                                .color(p.accent),
+                            )
+                            .on_hover_text(self.t(
+                                "点开看是哪几个文件、ffmpeg 报了什么",
+                                "Click to see which files failed and why",
+                            ))
+                            .clicked()
+                        {
+                            self.show_failures = true;
+                        }
                         ctx.request_repaint_after(std::time::Duration::from_millis(400));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2666,17 +2693,19 @@ impl App {
                     }
                 });
 
-                // 后台预热进度：大目录排进来会转很久，给个能停的按钮
+                // 后台预热进度：大目录排进来会转很久，给个能停的按钮。
+                // 转完了也得留着（改成「上次预热」），否则失败清单在设置页没入口。
                 let (warming, wdone, wtotal, wname) = crate::engine::warm_transcode_state();
                 let (wpending, wfailed) = crate::engine::warm_queue_stats();
-                if warming || wpending > 0 {
+                if warming || wpending > 0 || wfailed > 0 {
+                    let busy = warming || wpending > 0;
                     ui.horizontal(|ui| {
-                        let mut text = format!(
-                            "{} {}/{}",
-                            self.t("后台预热", "Background pre-cache"),
-                            wdone,
-                            wtotal
-                        );
+                        let head = if busy {
+                            self.t("后台预热", "Background pre-cache")
+                        } else {
+                            self.t("上次预热", "Last run")
+                        };
+                        let mut text = format!("{head} {wdone}/{wtotal}");
                         if wpending > 0 {
                             text.push_str(&format!("· {} {}", self.t("排队", "queued"), wpending));
                         }
@@ -2687,8 +2716,22 @@ impl App {
                             text.push_str(&format!("· {} {}", self.t("失败", "failed"), wfailed));
                         }
                         ui.label(RichText::new(text).small().color(p.dim));
+                        if wfailed > 0
+                            && ui
+                                .small_button(self.t("查看失败", "Details"))
+                                .on_hover_text(self.t(
+                                    "哪个文件、ffmpeg 报了什么",
+                                    "Which files failed and why",
+                                ))
+                                .clicked()
+                        {
+                            self.show_failures = true;
+                        }
                         if ui
-                            .small_button(self.t("停止预热", "Stop"))
+                            .add_enabled(
+                                busy,
+                                egui::Button::new(self.t("停止预热", "Stop")).small(),
+                            )
                             .on_hover_text(self.t(
                                 "清空还没开始的排队任务，正在转的这个会转完",
                                 "Drops queued jobs; the one in flight finishes",
@@ -4268,6 +4311,81 @@ impl App {
         self.show_about = open;
     }
 
+    /// 转码失败清单：哪几个文件坏了、ffmpeg 报了什么，别让人只看到「失败 1 次」。
+    fn failures_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let mut open = self.show_failures;
+        let mut clear = false;
+        egui::Window::new(self.t("转码失败", "Transcode failures"))
+            .open(&mut open)
+            .default_width(460.0)
+            .max_height(fit_window_height(ctx, 420.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                let list = crate::engine::transcode_failures();
+                if list.is_empty() {
+                    ui.label(
+                        RichText::new(self.t("最近的转码都成功了。", "No recent failures."))
+                            .small()
+                            .color(p.dim),
+                    );
+                    return;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        self.t("最近失败", "Recent failures"),
+                        list.len()
+                    ))
+                    .small()
+                    .color(p.dim),
+                );
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for f in &list {
+                            let age = ago_text(f.at);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&f.file).strong().color(p.text));
+                                let code = match f.exit {
+                                    Some(c) => format!("exit {c}"),
+                                    None => self.t("没跑起来", "did not start").to_string(),
+                                };
+                                ui.label(RichText::new(format!("· {code} · {age}")).small().color(p.dim));
+                            });
+                            // 报错原文可选中复制，用户贴 issue 直接用
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&f.reason).small().color(p.dim).monospace(),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(&f.path);
+                            ui.add_space(6.0);
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("清空记录", "Clear")).clicked() {
+                        clear = true;
+                    }
+                    ui.label(
+                        RichText::new(self.t(
+                            "转码失败多半是文件本身坏了或缺 ffmpeg",
+                            "Usually a broken file or missing ffmpeg",
+                        ))
+                        .small()
+                        .color(p.dim),
+                    );
+                });
+            });
+        if clear {
+            let n = crate::engine::clear_transcode_failures();
+            self.toast = Some((format!("已清空 {n} 条转码失败记录"), Instant::now()));
+        }
+        self.show_failures = open;
+    }
+
     /// 「选 zip / 选文件夹」的小浏览窗口：选中后直接安装。
     fn plugin_pick_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(want_zip) = self.plugin_pick.as_ref().map(|p| p.want_zip) else {
@@ -4507,6 +4625,26 @@ enum MenuAction {
 fn fit_window_height(ctx: &egui::Context, want: f32) -> f32 {
     let screen = ctx.screen_rect().height();
     want.min((screen - 120.0).max(260.0))
+}
+
+/// 失败记录的时间戳做成「多久以前」：比绝对时刻好读，也不用管时区。
+fn ago_text(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let age = now.saturating_sub(unix);
+    if age < 10 {
+        "刚刚".to_string()
+    } else if age < 60 {
+        format!("{age} 秒前")
+    } else if age < 3600 {
+        format!("{} 分钟前", age / 60)
+    } else if age < 86_400 {
+        format!("{} 小时前", age / 3600)
+    } else {
+        format!("{} 天前", age / 86_400)
+    }
 }
 
 fn column_widths(total: f32) -> [f32; 6] {

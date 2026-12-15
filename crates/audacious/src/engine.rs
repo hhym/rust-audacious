@@ -1961,7 +1961,7 @@ struct WarmJob {
     current: String,
     /// 还在队列里没开始的
     pending: usize,
-    /// 转失败的（文件坏了 / 磁盘满），不重试，记个数给设置页看
+    /// 转失败的个数（= 失败清单长度，UI 从 `warm_queue_stats()` 取，这里只为兼容旧日志）
     failed: usize,
 }
 
@@ -2002,9 +2002,9 @@ pub fn warm_transcode_state() -> (bool, usize, usize, String) {
 /// 设置页轮询：还有几个在排队、几个转失败了
 pub fn warm_queue_stats() -> (usize, usize) {
     let pending = warm_queue_lock().len();
-    let failed = match WARM_JOB.lock() {
-        Ok(g) => g.as_ref().map(|j| j.failed).unwrap_or(0),
-        Err(e) => e.into_inner().as_ref().map(|j| j.failed).unwrap_or(0),
+    let failed = match TRANSCODE_FAILS.lock() {
+        Ok(g) => g.len(),
+        Err(e) => e.into_inner().len(),
     };
     (pending, failed)
 }
@@ -2202,6 +2202,17 @@ pub fn take_open_settings_request() -> bool {
     OPEN_SETTINGS.swap(false, Ordering::SeqCst)
 }
 
+/// 外部请求打开「转码失败」窗口（脚本截图/验收用）
+static OPEN_FAILURES: AtomicBool = AtomicBool::new(false);
+
+pub fn request_open_failures() {
+    OPEN_FAILURES.store(true, Ordering::SeqCst);
+}
+
+pub fn take_open_failures_request() -> bool {
+    OPEN_FAILURES.swap(false, Ordering::SeqCst)
+}
+
 /// 设置页显示：ddb 内核（成功解码次数, 回退次数）
 pub fn ddb_decode_stats() -> (u64, u64) {
     (DDB_OK.load(Ordering::Relaxed), DDB_FALLBACK.load(Ordering::Relaxed))
@@ -2279,6 +2290,74 @@ fn transcode_cached(path: &Path) -> bool {
     std::fs::metadata(&out).map(|m| m.len() > 1024).unwrap_or(false)
 }
 
+/// 一次转码失败：给 UI 看的，只留最近 20 条，不落盘（重启清空）。
+#[derive(Clone, Debug)]
+pub struct TranscodeFailure {
+    /// 文件名（列表里显示这个，路径太长）
+    pub file: String,
+    /// 完整路径
+    pub path: String,
+    /// ffmpeg 的退出码；进程被杀/没启动起来时是 None
+    pub exit: Option<i32>,
+    /// stderr 尾三行（原始报错，别加工）
+    pub reason: String,
+    /// 发生时刻（unix 秒），UI 自己换算成「几秒前」
+    pub at: u64,
+}
+
+static TRANSCODE_FAILS: Mutex<Vec<TranscodeFailure>> = Mutex::new(Vec::new());
+const TRANSCODE_FAIL_CAP: usize = 20;
+
+/// 新的插最前面、老的挤出去。抽出来是为了单测能直接验顺序和容量。
+fn push_failure(list: &mut Vec<TranscodeFailure>, item: TranscodeFailure, cap: usize) {
+    list.insert(0, item);
+    list.truncate(cap);
+}
+
+fn record_transcode_failure(path: &Path, exit: Option<i32>, reason: &str) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let item = TranscodeFailure {
+        file: path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string()),
+        path: path.display().to_string(),
+        exit,
+        reason: reason.to_string(),
+        at,
+    };
+    {
+        let mut guard = match TRANSCODE_FAILS.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        push_failure(&mut guard, item, TRANSCODE_FAIL_CAP);
+    }
+}
+
+/// 设置页 / 底栏弹窗看：最近的转码失败（新的在前）
+pub fn transcode_failures() -> Vec<TranscodeFailure> {
+    let guard = match TRANSCODE_FAILS.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    guard.clone()
+}
+
+/// 清空失败记录（设置页「清空记录」）
+pub fn clear_transcode_failures() -> usize {
+    let mut guard = match TRANSCODE_FAILS.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let n = guard.len();
+    guard.clear();
+    n
+}
+
 /// 用 ffmpeg 把任意格式转成无损 FLAC，返回缓存文件路径（同一文件只转一次）。
 ///
 /// 为什么不是 PCM WAV：一张 4 分半的立体声专辑转成 WAV 是 45MB，FLAC 只要三分之一；
@@ -2348,6 +2427,7 @@ fn transcode(path: &Path) -> anyhow::Result<PathBuf> {
             reason
         );
         let _ = std::fs::remove_file(&tmp);
+        record_transcode_failure(path, output.status.code(), &reason);
         anyhow::bail!("ffmpeg 转码失败：{reason}");
     }
     std::fs::rename(&tmp, &out)?;
@@ -2813,5 +2893,25 @@ mod tests {
         // 单个文件就超上限：也要留着（最新的那份是刚转完的）
         let solo = vec![f("only", 300, 0)];
         assert!(plan_evictions(solo, 8 * 1_048_576).is_empty());
+    }
+
+    /// 失败记录：新的排最前，超过上限把最老的挤掉（UI 只留最近 20 条）。
+    #[test]
+    fn push_failure_keeps_newest_and_caps() {
+        let mk = |n: u64| TranscodeFailure {
+            file: format!("f{n}.ape"),
+            path: format!("/x/f{n}.ape"),
+            exit: Some(-22),
+            reason: "Invalid argument".into(),
+            at: n,
+        };
+        let mut list: Vec<TranscodeFailure> = Vec::new();
+        for n in 1..=5 {
+            push_failure(&mut list, mk(n), 3);
+        }
+        assert_eq!(list.len(), 3, "上限 3 条");
+        assert_eq!(list[0].file, "f5.ape", "最新的在最前");
+        assert_eq!(list[2].file, "f3.ape", "最老的被挤掉");
+        assert!(list.iter().all(|f| f.file != "f1.ape" && f.file != "f2.ape"));
     }
 }
