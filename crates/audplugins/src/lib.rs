@@ -2128,63 +2128,114 @@ pub fn scan_async(dir: PathBuf) -> Receiver<Vec<OnlinePlugin>> {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
-        let cache = cache::load_all();
-        let mut updates: HashMap<String, cache::Entry> = HashMap::new();
-        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        let cache = std::sync::Arc::new(cache::load_all());
+        let all = candidates(&dir);
+        let total = all.len();
 
-        for cand in candidates(&dir) {
-            let snapshot = cache.clone();
-            let (tx2, rx2) = std::sync::mpsc::channel();
-            let worker = cand.clone();
-            // 混淆过的大插件（如 QQ Music 0.3.0 的 dist）解析时递归很深，
-            // 默认 2MB 线程栈会直接 overflow，这里给足 16MB。
-            std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                let (plugin, update) = match worker {
-                    Candidate::MusicFree(path) => {
-                        let (plugin, update) = Plugin::load_using(&path, &snapshot);
-                        (OnlinePlugin::MusicFree(plugin), update)
-                    }
-                    Candidate::Mygo(path) => {
-                        let (plugin, update) = MygoPlugin::load_using(&path, &snapshot);
-                        (OnlinePlugin::Mygo(plugin), update)
-                    }
-                };
-                let _ = tx2.send((plugin, update));
-            })
-            .expect("spawn plugin scan worker");
-
-            match rx2.recv_timeout(Duration::from_secs(4)) {
-                Ok((plugin, update)) => {
-                    if let Some((key, entry)) = update {
-                        updates.insert(key, entry);
-                    }
-                    out.push(plugin);
-                }
-                Err(_) => {
-                    let path = cand.path();
-                    log::warn!("插件加载超时: {}", path.display());
-                    let error = "扫描超时：插件顶层代码跑了超过 4 秒（可能死循环），已跳过".to_string();
-                    out.push(match cand {
-                        Candidate::MusicFree(p) => OnlinePlugin::MusicFree(Plugin::synthetic(&p, error)),
-                        Candidate::Mygo(p) => OnlinePlugin::Mygo(MygoPlugin::synthetic(&p, error)),
-                    });
-                }
-            }
+        // 以前一个一个地加载：160 个插件要等半分钟，界面插件页一直是空的。
+        // 现在开几条线程并行跑，单个插件还是各自 4 秒超时，互不牵连。
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 6);
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(
+            all.into_iter().enumerate().collect::<std::collections::VecDeque<_>>(),
+        ));
+        let results = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let results = results.clone();
+            let cache = cache.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn(move || loop {
+                        let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some((idx, cand)) = next else { break };
+                        let (plugin, update) = load_one(&cand, &cache);
+                        if let Ok(mut list) = results.lock() {
+                            list.push((idx, plugin, update));
+                        }
+                    })
+                    .expect("spawn plugin scan worker"),
+            );
+        }
+        for h in handles {
+            let _ = h.join();
         }
 
-        let mut merged = cache;
+        let mut collected = results.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+        collected.sort_by_key(|(idx, _, _)| *idx);
+        let mut updates: HashMap<String, cache::Entry> = HashMap::new();
+        let mut out = Vec::with_capacity(total);
+        for (_, plugin, update) in collected {
+            if let Some((key, entry)) = update {
+                updates.insert(key, entry);
+            }
+            out.push(plugin);
+        }
+
+        let mut merged = (*cache).clone();
         for (k, v) in updates {
             merged.insert(k, v);
         }
         cache::save(&merged);
 
         out.sort_by_key(|p| p.name());
+        log::info!(
+            "插件扫描完成：{} 个，{} 线程，用时 {:.1} 秒",
+            total,
+            workers,
+            started.elapsed().as_secs_f64()
+        );
         let _ = tx.send(out);
     })
         .expect("spawn plugin scanner");
     rx
+}
+
+/// 加载单个插件；顶层代码跑超过 4 秒就当卡死跳过，不会把整个扫描拖住。
+fn load_one(
+    cand: &Candidate,
+    cache: &HashMap<String, cache::Entry>,
+) -> (OnlinePlugin, Option<(String, cache::Entry)>) {
+    let snapshot = cache.clone();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let worker = cand.clone();
+    // 混淆过的大插件（如 QQ Music 0.3.0 的 dist）解析时递归很深，
+    // 默认 2MB 线程栈会直接 overflow，这里给足 16MB。
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let (plugin, update) = match worker {
+                Candidate::MusicFree(path) => {
+                    let (plugin, update) = Plugin::load_using(&path, &snapshot);
+                    (OnlinePlugin::MusicFree(plugin), update)
+                }
+                Candidate::Mygo(path) => {
+                    let (plugin, update) = MygoPlugin::load_using(&path, &snapshot);
+                    (OnlinePlugin::Mygo(plugin), update)
+                }
+            };
+            let _ = tx2.send((plugin, update));
+        })
+        .expect("spawn plugin load worker");
+
+    match rx2.recv_timeout(Duration::from_secs(4)) {
+        Ok((plugin, update)) => (plugin, update),
+        Err(_) => {
+            let path = cand.path();
+            log::warn!("插件加载超时: {}", path.display());
+            let error = "扫描超时：插件顶层代码跑了超过 4 秒（可能死循环），已跳过".to_string();
+            let plugin = match cand {
+                Candidate::MusicFree(p) => OnlinePlugin::MusicFree(Plugin::synthetic(p, error)),
+                Candidate::Mygo(p) => OnlinePlugin::Mygo(MygoPlugin::synthetic(p, error)),
+            };
+            (plugin, None)
+        }
+    }
 }
 
 /// 扫描目录：根目录的 `.js` 当 MusicFree 插件，含 `plugin.json` 的子目录当 MyGo 插件。
