@@ -682,11 +682,36 @@ struct Engine {
     /// 上一次读到的 sink 位置。用来识别"换了源"：rodio 的位置是**当前源**内的位置，
     /// 队列里换到下一段时会跳回 0，这就是换段的信号。
     last_raw: f64,
+    /// 上一次"自动进阶"的时间，用来识别「刚开播就结束」的连环重来
+    last_advance: std::time::Instant,
+    quick_advances: u32,
     /// 电台断流检测：位置多久没动就重连
     stream_mark: f64,
     stream_mark_at: std::time::Instant,
     /// 断流重连的等待时长，连不上就翻倍，最长 60 秒
     stream_wait_secs: u64,
+}
+
+/// 这台机器到底有没有真的声卡。
+///
+/// 容器 / 云主机里常有「假」默认设备：`OutputStream::try_default()` 返回成功，
+/// 但没人取样本，sink 装进去就空，位置一直 0。于是引擎一路「起播→判空→起播」空转，
+/// repeat=All 下更是无限循环。Linux 上直接看 `/proc/asound/cards` 最省事。
+static SILENT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn system_has_audio_device() -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return true;
+    }
+    if std::env::var("AUDACIOUS_NO_AUDIO").map(|v| v != "0").unwrap_or(false) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string("/proc/asound/cards") else {
+        return false;
+    };
+    // 没有声卡时内容是 "--- no soundcards ---"
+    text.lines()
+        .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with("---"))
 }
 
 impl Engine {
@@ -708,7 +733,7 @@ impl Engine {
             spectrum,
             volume,
             output: None,
-            device_failed: false,
+            device_failed: !system_has_audio_device(),
             stream_playing: false,
             stream_mark: 0.0,
             stream_mark_at: std::time::Instant::now(),
@@ -720,6 +745,8 @@ impl Engine {
             chain_cursor: None,
             prefetch_tried: None,
             last_raw: 0.0,
+            last_advance: std::time::Instant::now(),
+            quick_advances: 0,
             sink: None,
             null: None,
         }
@@ -1098,7 +1125,9 @@ impl Engine {
             }
             Err(err) => {
                 // 设备失败 → 静音解码兜底
-                log::warn!("音频输出不可用（{err}），改用静音解码");
+                if !SILENT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("音频输出不可用（{err}），改用静音解码（同类提示只报一次）");
+                }
                 match NullPlayer::start(media_path.clone(), range, self.spectrum.clone()) {
                     Ok(player) => {
                         sample_rate = player.rate;
@@ -1526,6 +1555,33 @@ impl Engine {
         }
 
         if advance {
+            // 有些环境（容器 / 云主机）的 ALSA 有个"null"默认设备：`try_default` 成功、
+            // 但没人取样本，sink 一装东西就立刻空，位置还停在 0。继续这样"起播→判空→
+            // 再起播"会一路空转（repeat-all 下直接无限循环），所以认出这种假输出，
+            // 关掉它改用静音解码，让位置按真实时间轴走。
+            if !self.stream_playing && self.output.is_some() {
+                let instant = self
+                    .sink
+                    .as_ref()
+                    .map(|s| s.get_pos().as_secs_f64())
+                    .unwrap_or(0.0);
+                if instant < 0.05 {
+                    log::warn!("音频输出没有真正出声（位置停在 0 就算播完），改用静音解码");
+                    self.sink = None;
+                    self.output = None;
+                    self.device_failed = true;
+                    self.chain.clear();
+                    self.chain_cursor = None;
+                    self.prefetch_tried = None;
+                    self.last_raw = 0.0;
+                    if let Some(i) = self.playlist.lock().ok().and_then(|pl| pl.playing) {
+                        self.start(i);
+                    } else {
+                        self.stop_at_end();
+                    }
+                    return;
+                }
+            }
             // 链上可能排了好几段：从最后一段往后翻，别从头再数一遍
             if let Some(last) = self.chain.last().map(|c| c.0) {
                 if let Ok(mut pl) = self.playlist.lock() {
@@ -1536,6 +1592,22 @@ impl Engine {
             self.chain_cursor = None;
             self.prefetch_tried = None;
             self.last_raw = 0.0;
+            // 没有音频设备、或文件本身解不出声时，一首歌可能"刚开播就算播完"；
+            // repeat-all 会立刻再起一遍，既烧 CPU 也会把调用栈一路叠到溢出。
+            if self.last_advance.elapsed() > Duration::from_millis(150) {
+                self.quick_advances = 0;
+            }
+            self.last_advance = std::time::Instant::now();
+            self.quick_advances += 1;
+            if self.quick_advances > 5 {
+                log::warn!(
+                    "连续 {} 次刚开播就结束，先停下：检查音频设备，或文件是不是解不出声",
+                    self.quick_advances
+                );
+                self.quick_advances = 0;
+                self.stop_at_end();
+                return;
+            }
             self.step(true);
         }
     }
