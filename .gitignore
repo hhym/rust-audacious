@@ -4,3 +4,6 @@
 .DS_Store
 /dist/rust-audacious-*
 /dist/*.zip
+
+# 打包暂存目录不入库
+_pkg*/
