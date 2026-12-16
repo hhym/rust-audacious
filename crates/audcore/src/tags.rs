@@ -38,6 +38,24 @@ pub fn read(path: &Path) -> Metadata {
         meta.album = clean_text(tag.album().as_deref().unwrap_or(""));
     }
 
+    // 只有「艺人 - 歌名」没有艺人字段的老 MP3：把艺人拆出来，别再让艺人列全是「—」
+    if meta.artist.trim().is_empty() {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let source = if meta.title.trim().is_empty() {
+            stem
+        } else {
+            meta.title.clone()
+        };
+        if let Some((artist, title)) = split_artist_title(&source) {
+            meta.artist = artist;
+            // 标题里带着的艺人也摘出去，免得「标题 BEYOND - 光辉岁月 / 艺人 BEYOND」重一遍
+            meta.title = title;
+        }
+    }
+
     let dur = tagged.properties().duration();
     if !dur.is_zero() {
         meta.length = Some(dur.as_secs_f64());
@@ -117,6 +135,25 @@ pub fn read_lyric(path: &Path) -> Option<String> {
     tag.get_string(&ItemKey::Lyrics)
         .map(|s| s.to_string())
         .filter(|s| !s.trim().is_empty())
+}
+
+/// 从「艺人 - 歌名」这种写法里拆出艺人和歌名。
+///
+/// 国内老 MP3 很多只写一个标题字段（`BEYOND - 光辉岁月`、`0091董文华 - 军港之夜`），
+/// 艺人字段是空的；这里把开头的曲目编号和分隔符去掉再拆，拆不出来就返回 None。
+pub fn split_artist_title(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    let rest = trimmed[digits..].trim_start();
+    let (left, right) = rest.split_once(" - ")?;
+    let (left, right) = (left.trim(), right.trim());
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left.to_string(), right.to_string()))
 }
 
 /// 把歌词写成同目录同名 `.lrc`（UTF-8）。已有非空 `.lrc` 时不动它，返回 None。
@@ -212,6 +249,23 @@ mod tests {
         // 真 Latin-1 文本（法语）不该被动
         let cafe = "Caf\u{e9}";
         assert_eq!(repair_legacy_encoding(cafe), cafe);
+    }
+
+    #[test]
+    fn splits_artist_from_title_when_artist_missing() {
+        assert_eq!(
+            split_artist_title("BEYOND - 光辉岁月"),
+            Some(("BEYOND".to_string(), "光辉岁月".to_string()))
+        );
+        // 曲目编号要先去掉
+        assert_eq!(
+            split_artist_title("0091董文华 - 军港之夜"),
+            Some(("董文华".to_string(), "军港之夜".to_string()))
+        );
+        // 拆不出来就保持原样，不瞎猜
+        assert_eq!(split_artist_title("晴天"), None);
+        assert_eq!(split_artist_title(" - 光辉岁月"), None);
+        assert_eq!(split_artist_title(""), None);
     }
 
     #[test]

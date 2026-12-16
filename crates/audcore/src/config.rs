@@ -120,6 +120,9 @@ pub struct Config {
     /// 上次退出时的窗口内尺寸（宽、高）；迷你模式下不记
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
+    /// 上次退出时窗口左上角在屏幕上的位置；迷你模式下不记
+    #[serde(default)]
+    pub window_pos: Option<[f32; 2]>,
     /// 启动时恢复上次的播放队列（含在线曲目的出处）
     #[serde(default = "default_restore_queue")]
     pub restore_queue: bool,
@@ -153,6 +156,7 @@ impl Default for Config {
             lyric_karaoke: false,
             disabled_plugins: Vec::new(),
             window_size: None,
+            window_pos: None,
             restore_queue: true,
             check_stale_days: default_check_stale_days(),
         }

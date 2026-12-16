@@ -2415,6 +2415,24 @@ impl App {
                     }
                 }
             }
+            // 位置单独记一份：显示器换了就按原坐标放，夹不到就交给窗口管理器
+            if let Some(rect) = ctx.input(|i| i.viewport().outer_rect) {
+                let pos = [rect.min.x, rect.min.y];
+                let sane = pos[0].is_finite()
+                    && pos[1].is_finite()
+                    && pos[0] > -10000.0
+                    && pos[1] > -10000.0;
+                let changed = match self.config.window_pos {
+                    Some(old) => (old[0] - pos[0]).abs() > 2.0 || (old[1] - pos[1]).abs() > 2.0,
+                    None => true,
+                };
+                if sane && changed {
+                    self.config.window_pos = Some(pos);
+                    if let Err(err) = self.config.save() {
+                        log::warn!("保存窗口位置失败：{err}");
+                    }
+                }
+            }
         }
 
         // 队列：没变就不写盘

@@ -132,9 +132,17 @@ fn run() -> eframe::Result<()> {
         .window_size
         .map(|[w, h]| [w.clamp(520.0, 10000.0), h.clamp(130.0, 10000.0)])
         .unwrap_or([1180.0, 720.0]);
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(inner)
-        .with_min_inner_size([520.0, 130.0])
+        .with_min_inner_size([520.0, 130.0]);
+    // 上次退出时窗口在哪就在哪开；坐标明显是「最小化后的 -32000」这类脏值就忽略
+    if let Some([x, y]) = config
+        .window_pos
+        .filter(|[x, y]| x.is_finite() && y.is_finite() && *x > -10000.0 && *y > -10000.0)
+    {
+        viewport = viewport.with_position(egui::Pos2::new(x, y));
+    }
+    let viewport = viewport
         .with_icon(AppIcon::build())
         .with_title(format!("Audacious RS {}", audcore::VERSION));
 
@@ -197,7 +205,14 @@ fn init_logging() {
             .map(|d| d.join("audacious-rs"))
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(file) = std::fs::File::create(dir.join("app.log")) {
+        // 上一次的日志留一份：出问题时至少还能看到崩溃前那一轮
+        let log_path = dir.join("app.log");
+        if let Ok(meta) = std::fs::metadata(&log_path) {
+            if meta.len() > 0 {
+                let _ = std::fs::rename(&log_path, dir.join("app.log.1"));
+            }
+        }
+        if let Ok(file) = std::fs::File::create(&log_path) {
             builder.target(env_logger::Target::Pipe(Box::new(file)));
         }
     }
