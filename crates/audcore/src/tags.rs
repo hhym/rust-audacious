@@ -88,6 +88,16 @@ pub fn repair_legacy_encoding(text: &str) -> String {
     if !text.chars().any(|c| ('\u{80}'..='\u{FF}').contains(&c)) {
         return text.to_string();
     }
+    // 孤立的一两个高位字符多半是标题里本来就有的「·」「°」「©」这类符号，
+    // 不是整串被当成拉丁字母解码的乱码；按字节重解会把它们连同后面的字母一起吃掉。
+    let total = text.chars().count();
+    let high = text
+        .chars()
+        .filter(|c| ('\u{80}'..='\u{FF}').contains(c))
+        .count();
+    if high < 2 || high * 100 < total * 20 {
+        return text.to_string();
+    }
     let mut bytes = Vec::with_capacity(text.len());
     for c in text.chars() {
         let code = c as u32;
@@ -249,6 +259,20 @@ mod tests {
         // 真 Latin-1 文本（法语）不该被动
         let cafe = "Caf\u{e9}";
         assert_eq!(repair_legacy_encoding(cafe), cafe);
+    }
+
+    #[test]
+    fn keeps_separators_in_plain_titles() {
+        // 「·」是 U+00B7，落在 Latin-1 补充区里，但它是标题本来的一部分，不是乱码
+        for text in ["DJ·Remix", "Love·You", "A·B", "周杰伦·稻香"] {
+            assert_eq!(repair_legacy_encoding(text), text, "{text} 不该被当成乱码");
+        }
+    }
+
+    #[test]
+    fn still_repairs_short_mojibake() {
+        let broken = as_latin1("董文华");
+        assert_eq!(repair_legacy_encoding(&broken), "董文华");
     }
 
     #[test]
