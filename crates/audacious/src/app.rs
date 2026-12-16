@@ -3017,6 +3017,8 @@ impl App {
     }
 
     fn reload_media_plugins(&mut self) {
+        // 首次启动铺好内置歌词插件，本地曲目开箱就能取词
+        audplugins::ensure_bundled();
         let dir = audplugins::plugins_dir();
         let _ = std::fs::create_dir_all(&dir);
         if self.scan_rx.is_some() {

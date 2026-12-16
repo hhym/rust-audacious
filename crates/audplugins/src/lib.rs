@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+mod bundled;
 mod cache;
 pub mod checks;
 pub mod local;
 mod mygo;
 pub use local::{LocalSource, LocalTrack, LOCAL_NAME};
+pub use bundled::ensure_bundled;
 pub use mygo::{discover_mygo, MygoManifest, MygoPlugin, SettingDef};
 use std::sync::{Mutex, OnceLock};
 
