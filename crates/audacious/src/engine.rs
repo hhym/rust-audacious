@@ -2141,6 +2141,31 @@ pub fn warm_cancel_path(path: &Path) -> bool {
     true
 }
 
+/// 从队列里摘掉这些路径（纯函数，单测直接喂 VecDeque），返回摘掉几条。
+fn forget_from_queue(q: &mut VecDeque<PathBuf>, paths: &[PathBuf]) -> usize {
+    let before = q.len();
+    q.retain(|p| !paths.iter().any(|x| x == p));
+    before - q.len()
+}
+
+/// 播放列表里删掉这些文件时同步撤预热：用户已经不要了，还继续转就是白烧磁盘和 CPU。
+/// 返回撤掉几条；正在转的那一个照转完（半途停 ffmpeg 会把缓存写成半截）。
+pub fn warm_forget_paths(paths: &[PathBuf]) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    let removed = {
+        let mut q = warm_queue_lock();
+        forget_from_queue(&mut q, paths)
+    };
+    if removed > 0 {
+        let pending = warm_queue_lock().len();
+        warm_set(|j| j.pending = pending);
+        log::info!("删除曲目：撤掉 {removed} 个预热任务（队列剩 {pending}）");
+    }
+    removed
+}
+
 /// 从失败清单里摘掉某条（重试前先清掉旧记录，转成功就不会再出现）。
 pub fn drop_transcode_failure(path: &Path) -> bool {
     let mut guard = match TRANSCODE_FAILS.lock() {
@@ -3002,6 +3027,24 @@ mod tests {
         // 单个文件就超上限：也要留着（最新的那份是刚转完的）
         let solo = vec![f("only", 300, 0)];
         assert!(plan_evictions(solo, 8 * 1_048_576).is_empty());
+    }
+
+    /// 删曲目时撤预热：只摘列表里删掉的那些，别的照留。
+    #[test]
+    fn forget_from_queue_drops_only_given_paths() {
+        let mk = |n: &str| PathBuf::from(format!("/m/{n}.wv"));
+        let mut q: VecDeque<PathBuf> = [mk("a"), mk("b"), mk("c")]
+            .into_iter()
+            .collect();
+        // b 在、z 不在：只算摘掉 1 条
+        assert_eq!(forget_from_queue(&mut q, &[mk("b"), mk("z")]), 1);
+        assert_eq!(q.iter().cloned().collect::<Vec<_>>(), vec![mk("a"), mk("c")]);
+        // 都没排队：返回 0，不动队列
+        assert_eq!(forget_from_queue(&mut q, &[mk("b")]), 0);
+        assert_eq!(q.len(), 2);
+        // 空输入：快速返回
+        assert_eq!(forget_from_queue(&mut q, &[]), 0);
+        assert_eq!(q.len(), 2);
     }
 
     /// 失败记录：新的排最前，超过上限把最老的挤掉（UI 只留最近 20 条）。

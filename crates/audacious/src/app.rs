@@ -1471,13 +1471,22 @@ impl App {
                 .clicked()
             {
                 let indexes: Vec<usize> = self.song_select.iter().rev().copied().collect();
+                let mut removed_paths: Vec<std::path::PathBuf> = Vec::new();
                 if let Ok(mut pl) = self.shared.playlist.lock() {
                     for index in indexes {
+                        if let Some(e) = pl.entries.get(index) {
+                            removed_paths.push(std::path::PathBuf::from(&e.path));
+                        }
                         pl.remove(index);
                     }
                 }
+                // 删掉的文件没必要再预热
+                let forgot = crate::engine::warm_forget_paths(&removed_paths);
                 self.song_select.clear();
                 self.shared.send(Cmd::Refresh);
+                if forgot > 0 {
+                    self.toast(format!("已撤掉 {forgot} 个没必要的预热"));
+                }
             }
             if selected > 0 {
                 ui.label(
@@ -1719,8 +1728,15 @@ impl App {
             match action {
                 MenuAction::Play => self.shared.send(Cmd::PlayIndex(index)),
                 MenuAction::Remove => {
+                    let mut removed: Vec<std::path::PathBuf> = Vec::new();
                     if let Ok(mut pl) = self.shared.playlist.lock() {
+                        if let Some(e) = pl.entries.get(index) {
+                            removed.push(std::path::PathBuf::from(&e.path));
+                        }
                         pl.remove(index);
+                    }
+                    if crate::engine::warm_forget_paths(&removed) > 0 {
+                        self.toast("已撤掉这首歌没必要的预热");
                     }
                     self.shared.send(Cmd::Refresh);
                 }

@@ -241,7 +241,14 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
         "playlist-remove" => match req.arg_u64(0) {
             Some(one_based) => {
                 let idx = one_based.saturating_sub(1) as usize;
+                let gone = pl
+                    .entries
+                    .get(idx)
+                    .map(|e| PathBuf::from(&e.path))
+                    .into_iter()
+                    .collect::<Vec<_>>();
                 pl.remove(idx);
+                crate::engine::warm_forget_paths(&gone);
                 shared.send(Cmd::Refresh);
                 Response::empty()
             }
@@ -249,6 +256,8 @@ pub fn dispatch(req: &Request, shared: &Shared) -> Response {
         },
         "playlist-clear" => {
             pl.clear();
+            // 列表空了，预热也没意义：整队撤掉（正在转的那个会转完）
+            crate::engine::warm_transcode_cancel();
             shared.send(Cmd::Stop);
             Response::empty()
         }

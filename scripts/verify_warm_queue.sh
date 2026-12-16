@@ -239,6 +239,46 @@ echo "  转完 $done_n 个（应为 3：track1/2/4）"
 grep -q "转码完成：.*track3\.wv" "$WORK/cancel.log" && bad "track3 居然还是转了" || ok "track3 没被转（取消生效）"
 stop_app
 
+# ⑧ 删曲目会撤预热：IPC 删第 3 首，它就该从队列里消失，其余照转
+rm -rf "$WORK/cache/audacious-rs-ffmpeg"
+start_app delone
+"$BIN/audtool" playlist-clear >/dev/null 2>&1
+for n in 1 2 3 4; do
+  "$BIN/audtool" playlist-add "$WORK/track$n.wv" >/dev/null 2>&1
+done
+sleep 0.5
+rm1=$(ipc '{"cmd":"playlist-remove","args":[3]}')
+for i in $(seq 1 600); do
+  s=$(ipc '{"cmd":"warm-status"}')
+  echo "$s" | grep -q '"running":false' && [ "$(field "$s" pending)" = "0" ] && break
+  sleep 0.2
+done
+echo "  删第 3 首返回 $rm1"
+grep -q "删除曲目：撤掉" "$WORK/delone.log" && ok "删曲目时撤了对应预热（日志有「删除曲目：撤掉」）" || bad "删曲目没撤预热"
+grep -q "转码完成：.*track3\.wv" "$WORK/delone.log" && bad "已删除的 track3 还是转了" || ok "已删除的 track3 没被转"
+done_n=$(grep -c "FFmpeg 转码完成：.*track[0-9]\.wv" "$WORK/delone.log" || true)
+echo "  转完 $done_n 个（应为 3：track1/2/4）"
+[ "$done_n" = "3" ] && ok "其余三条照转" || bad "转完数量不对：$done_n"
+stop_app
+
+# ⑨ 清空播放列表：整队预热一起撤（列表都没了还转什么）
+rm -rf "$WORK/cache/audacious-rs-ffmpeg"
+start_app delall
+"$BIN/audtool" playlist-clear >/dev/null 2>&1
+for n in 1 2 3 4; do
+  "$BIN/audtool" playlist-add "$WORK/track$n.wv" >/dev/null 2>&1
+done
+sleep 0.3
+"$BIN/audtool" playlist-clear >/dev/null 2>&1
+sleep 2
+after=$(ipc '{"cmd":"warm-status"}')
+done_n=$(grep -c "FFmpeg 转码完成：.*track[0-9]\.wv" "$WORK/delall.log" || true)
+echo "  清空列表后 $after，转完 $done_n 个"
+grep -q "预热转码已清空队列" "$WORK/delall.log" && ok "清空列表撤掉了整队预热" || bad "清空列表没撤预热"
+[ "$done_n" -le 1 ] && ok "最多只转完正在转的那 1 个（实际 $done_n）" || bad "清空后还转了 $done_n 个"
+[ "$(field "$after" pending)" = "0" ] && ok "清空后 pending=0" || bad "清空后还在排队：$after"
+stop_app
+
 kill "$XPID" 2>/dev/null
 echo "通过 $PASS / 失败 $FAIL"
 [ "$FAIL" -eq 0 ]
