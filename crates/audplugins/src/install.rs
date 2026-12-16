@@ -36,6 +36,28 @@ fn sanitize(value: &str) -> String {
     }
 }
 
+/// 只取 `plugin.json` 的 id，给插件去重用。
+pub(crate) fn plugin_manifest_id(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join("plugin.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 只取 `plugin.json` 的 version，给「同名插件留新版本」用。
+pub(crate) fn plugin_manifest_version(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join("plugin.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// 读 `plugin.json` 里的 `id` / `name`，读不到就用目录名兜底。
 fn manifest_of(dir: &Path) -> Option<(String, String)> {
     let raw = std::fs::read_to_string(dir.join("plugin.json")).ok()?;

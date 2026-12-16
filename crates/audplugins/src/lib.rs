@@ -1981,21 +1981,128 @@ fn musicfree_home_page(value: &Value) -> HomePage {
     page
 }
 
+/// 备份 / 临时目录不算插件：`.bak`、`lrclib-lyrics.bak`、`xxx.old`、`.disabled`、
+/// 编辑器的 `#x#`、`~` 尾巴等等。以前把插件目录改名备份后，界面上会多出第二个同名插件。
+pub fn is_backup_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with('.') || (lower.starts_with('#') && lower.ends_with('#')) {
+        return true;
+    }
+    [".bak", ".old", ".orig", ".disabled", ".off", ".save", ".tmp", "~"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+        || lower.contains(".bak")
+}
+
+/// 插件的「身份」：MyGo 读 `plugin.json` 的 id（读不到用目录名），MusicFree 用文件名。
+fn candidate_keys(cand: &Candidate) -> Vec<String> {
+    let dir_name = |p: &Path| {
+        p.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    match cand {
+        Candidate::MusicFree(p) => {
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            vec![stem]
+        }
+        Candidate::Mygo(p) => {
+            // 清单 id 和目录名都当身份：插件目录常以 id 命名，但有人会改成 `bilibili`、
+            // 而 id 写成 `com.example.bilibili`，两种都要能挡住同名 .js
+            let mut keys = vec![dir_name(p)];
+            if let Some(id) = install::plugin_manifest_id(p) {
+                keys.push(id);
+            }
+            keys
+        }
+    }
+}
+
 /// 扫描候选：根目录的 `.js`、含 `plugin.json` 的子目录。
+///
+/// 同一身份的插件只留一份：`bilibili/`（有 plugin.json）优先于同名 `bilibili.js`，
+/// 备份目录、隐藏文件直接跳过。
 fn candidates(dir: &Path) -> Vec<Candidate> {
-    let mut out = Vec::new();
+    let mut out: Vec<Candidate> = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
+    let mut found: Vec<(String, Candidate)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if is_backup_name(&name) {
+            continue;
+        }
         if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("js") {
-            out.push(Candidate::MusicFree(path));
+            found.push((name, Candidate::MusicFree(path)));
         } else if path.is_dir() && path.join("plugin.json").is_file() {
-            out.push(Candidate::Mygo(path));
+            found.push((name, Candidate::Mygo(path)));
+        }
+    }
+    // 目录形插件（带清单）排在前面，同名 .js 让位
+    found.sort_by(|a, b| {
+        let rank = |c: &Candidate| match c {
+            Candidate::Mygo(_) => 0,
+            Candidate::MusicFree(_) => 1,
+        };
+        rank(&a.1).cmp(&rank(&b.1)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut chosen: HashMap<String, usize> = HashMap::new();
+    for (_, cand) in found {
+        let keys = candidate_keys(&cand);
+        let existing = keys.iter().find_map(|k| chosen.get(k).copied());
+        match existing {
+            None => {
+                let idx = out.len();
+                for k in keys {
+                    chosen.insert(k, idx);
+                }
+                out.push(cand);
+            }
+            Some(idx) => {
+                // 同身份出现多份（`qqmusic` / `qqmusic-014`）：留版本号大的那份
+                let newer = version_of(&cand) > version_of(&out[idx]);
+                if newer {
+                    log::info!(
+                        "同名插件留新版本：{} 替换 {}",
+                        cand.path().display(),
+                        out[idx].path().display()
+                    );
+                    let old_keys = candidate_keys(&out[idx]);
+                    out[idx] = cand;
+                    for k in old_keys.into_iter().chain(keys) {
+                        chosen.insert(k, idx);
+                    }
+                } else {
+                    log::info!(
+                        "跳过重复插件：{}（同身份的已经有了，且版本不更新）",
+                        cand.path().display()
+                    );
+                }
+            }
         }
     }
     out
+}
+
+/// 挑「谁更新」用：MyGo 看清单 version，MusicFree 看文件名里的数字，都没有就当 0。
+fn version_of(cand: &Candidate) -> Vec<u64> {
+    let text = match cand {
+        Candidate::Mygo(p) => install::plugin_manifest_version(p).unwrap_or_default(),
+        Candidate::MusicFree(p) => p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    };
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect()
 }
 
 #[derive(Clone)]
@@ -2081,9 +2188,16 @@ pub fn scan_async(dir: PathBuf) -> Receiver<Vec<OnlinePlugin>> {
 }
 
 /// 扫描目录：根目录的 `.js` 当 MusicFree 插件，含 `plugin.json` 的子目录当 MyGo 插件。
+/// 与界面列表走同一套去重规则，避免「界面一个、播放时两个」。
 pub fn discover_all(dir: &Path) -> Vec<OnlinePlugin> {
-    let mut out: Vec<OnlinePlugin> = discover(dir).into_iter().map(OnlinePlugin::MusicFree).collect();
-    out.extend(discover_mygo(dir).into_iter().map(OnlinePlugin::Mygo));
+    let mut out: Vec<OnlinePlugin> = candidates(dir)
+        .into_iter()
+        .map(|c| match c {
+            Candidate::MusicFree(p) => OnlinePlugin::MusicFree(Plugin::load(&p)),
+            Candidate::Mygo(p) => OnlinePlugin::Mygo(MygoPlugin::load(&p)),
+        })
+        .collect();
+    out.sort_by_key(|p| p.name());
     out
 }
 
@@ -2117,6 +2231,41 @@ module.exports = {
   async getLyric() { return { rawLrc: "[00:00]hello" }; },
 };
 "#;
+
+    #[test]
+    fn backup_dirs_and_duplicate_sources_are_skipped() {
+        let root = std::env::temp_dir().join(format!("audplug-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bilibili")).unwrap();
+        std::fs::write(root.join("bilibili/plugin.json"), r#"{"id":"com.example.bilibili","name":"Bilibili"}"#).unwrap();
+        std::fs::write(root.join("bilibili.js"), "module.exports = { platform: 'bilibili', version: '1' };").unwrap();
+        std::fs::create_dir_all(root.join("lrclib-lyrics.bak")).unwrap();
+        std::fs::write(root.join("lrclib-lyrics.bak/plugin.json"), r#"{"id":"lrclib-lyrics","name":"LRCLib"}"#).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".hidden/plugin.json"), r#"{"id":"hidden","name":"Hidden"}"#).unwrap();
+        std::fs::write(root.join("alone.js"), "module.exports = { platform: 'alone', version: '1' };").unwrap();
+
+        let list = candidates(&root);
+        let names: Vec<String> = list
+            .iter()
+            .map(|c| match c {
+                Candidate::MusicFree(p) => format!("js:{}", p.file_stem().unwrap().to_string_lossy()),
+                Candidate::Mygo(p) => format!("dir:{}", p.file_name().unwrap().to_string_lossy()),
+            })
+            .collect();
+        assert_eq!(names, vec!["dir:bilibili".to_string(), "js:alone".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_names_are_recognised() {
+        for name in ["lrclib-lyrics.bak", "x.bak1", "x.old", "x.js~", ".hidden", "#tmp#", "x.disabled"] {
+            assert!(is_backup_name(name), "{name} 应算备份");
+        }
+        for name in ["lrclib-lyrics", "bilibili.js", "QQ音乐", "qq-music-dist"] {
+            assert!(!is_backup_name(name), "{name} 不该算备份");
+        }
+    }
 
     #[test]
     fn home_page_normalizes_mygo() {
