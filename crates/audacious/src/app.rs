@@ -255,7 +255,7 @@ pub struct App {
     home_rx: Option<std::sync::mpsc::Receiver<Result<audplugins::HomePage, String>>>,
     home_error: Option<String>,
     /// 目录扫描结果（后台线程扫完再一次性塞进列表）
-    dir_scan_rx: Option<Receiver<(Vec<PathBuf>, u128)>>,
+    dir_scan_rx: Option<Receiver<(Vec<audcore::Entry>, Vec<PathBuf>, u128)>>,
     /// 目录扫描已看过多少条目 / 是否要停 / 什么时候开始的
     dir_scan_seen: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     dir_scan_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -825,7 +825,19 @@ impl App {
                         Some(&*stop_thread),
                     );
                 }
-                let _ = tx.send((files, start.elapsed().as_millis()));
+                // 标签也在这个线程里读完：1600 多首要二十多秒，
+                // 放主线程读界面就一路冻着（以前最早那版就是这样）。
+                let mut cues = Vec::new();
+                let mut audio = Vec::new();
+                for f in files {
+                    if crate::ipc_server::is_cue(&f) {
+                        cues.push(f);
+                    } else {
+                        audio.push(f);
+                    }
+                }
+                let entries = ipc_server::read_entries_parallel(&audio);
+                let _ = tx.send((entries, cues, start.elapsed().as_millis()));
             });
             self.dir_scan_rx = Some(rx);
             self.dir_scan_seen = Some(seen);
@@ -856,29 +868,32 @@ impl App {
 
     /// 收后台目录扫描结果。
     fn poll_scan(&mut self) {
-        let mut done: Option<(Vec<PathBuf>, u128)> = None;
+        let mut done: Option<(Vec<audcore::Entry>, Vec<PathBuf>, u128)> = None;
         if let Some(rx) = &self.dir_scan_rx {
             if let Ok(item) = rx.try_recv() {
                 done = Some(item);
             }
         }
-        let Some((files, ms)) = done else { return };
+        let Some((entries, cues, ms)) = done else { return };
         self.dir_scan_rx = None;
         self.dir_scan_seen = None;
         self.dir_scan_stop = None;
         self.dir_scan_at = None;
-        let count = files.len();
+        let count = entries.len() + cues.len();
         let (added, new_paths) = {
             let Ok(mut pl) = self.shared.playlist.lock() else {
                 return;
             };
             let before = pl.len();
-            for f in &files {
-                if crate::ipc_server::is_cue(f) {
-                    crate::ipc_server::add_cue(&mut pl, f);
-                } else {
-                    pl.add_path(f);
+            // 条目已经在后台读好了，这里只做去重和追加，拿锁的时间可以忽略
+            for e in entries {
+                let path = e.path.clone();
+                if !pl.entries.iter().any(|x| x.path == path && path.exists()) {
+                    pl.entries.push(e);
                 }
+            }
+            for cue in &cues {
+                crate::ipc_server::add_cue(&mut pl, cue);
             }
             let new_paths = (before..pl.len())
                 .filter_map(|i| pl.get(i).map(|e| e.path.clone()))
