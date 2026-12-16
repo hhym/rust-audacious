@@ -13,7 +13,7 @@ fn main() {
     }
     for dir in dirs {
         println!("================ {}", dir.display());
-        let plugin: OnlinePlugin = OnlinePlugin::Mygo(MygoPlugin::load(&dir));
+        let plugin: OnlinePlugin = OnlinePlugin::Mygo(Box::new(MygoPlugin::load(&dir)));
         println!("name    : {}", plugin.name());
         println!("version : {}", plugin.version());
         if let Some(err) = plugin.error() {

@@ -899,7 +899,7 @@ fn native_spawn(
         stdin,
         reader: std::io::BufReader::new(stdout.expect("stdout piped")),
     };
-    process_registry().lock().unwrap().insert(id, handle);
+    process_registry().lock().unwrap_or_else(|e| e.into_inner()).insert(id, handle);
     Ok(boa_engine::JsValue::from(id as f64))
 }
 
@@ -911,7 +911,7 @@ fn native_spawn_write(
     use std::io::Write;
     let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
     let text = js_arg_string(args, 1);
-    let mut map = process_registry().lock().unwrap();
+    let mut map = process_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = map.get_mut(&id) {
         if let Some(stdin) = handle.stdin.as_mut() {
             stdin
@@ -932,7 +932,7 @@ fn native_spawn_read_line(
     let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
     let mut line = String::new();
     let read = {
-        let mut map = process_registry().lock().unwrap();
+        let mut map = process_registry().lock().unwrap_or_else(|e| e.into_inner());
         match map.get_mut(&id) {
             Some(handle) => handle.reader.read_line(&mut line),
             None => {
@@ -958,7 +958,7 @@ fn native_spawn_kill(
     _ctx: &mut boa_engine::Context,
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
     let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-    if let Some(mut handle) = process_registry().lock().unwrap().remove(&id) {
+    if let Some(mut handle) = process_registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
         let _ = handle.child.kill();
     }
     Ok(boa_engine::JsValue::undefined())
@@ -970,7 +970,7 @@ fn native_spawn_close_stdin(
     _ctx: &mut boa_engine::Context,
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
     let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-    if let Some(handle) = process_registry().lock().unwrap().get_mut(&id) {
+    if let Some(handle) = process_registry().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
         handle.stdin.take();
     }
     Ok(boa_engine::JsValue::undefined())
@@ -982,7 +982,7 @@ fn native_spawn_wait(
     _ctx: &mut boa_engine::Context,
 ) -> boa_engine::JsResult<boa_engine::JsValue> {
     let id = args.first().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
-    let mut map = process_registry().lock().unwrap();
+    let mut map = process_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(handle) = map.get_mut(&id) {
         match handle.child.wait() {
             Ok(status) => Ok(boa_engine::JsValue::from(status.code().unwrap_or(-1) as f64)),
@@ -1628,7 +1628,7 @@ pub enum OnlinePlugin {
     /// MusicFree：单个 `.js` 文件
     MusicFree(Plugin),
     /// MyGo：一个目录 + `plugin.json`
-    Mygo(MygoPlugin),
+    Mygo(Box<MygoPlugin>),
     /// 本地音乐：宿主内置的伪源，把本地文件聚成一个音源，固定排第一位
     Local(LocalSource),
 }
@@ -1850,7 +1850,7 @@ impl OnlinePlugin {
     /// MyGo 插件才有：设置项与读写。
     pub fn as_mygo(&self) -> Option<&MygoPlugin> {
         match self {
-            OnlinePlugin::Mygo(p) => Some(p),
+            OnlinePlugin::Mygo(p) => Some(&**p),
             _ => None,
         }
     }
@@ -2216,7 +2216,7 @@ fn load_one(
                 }
                 Candidate::Mygo(path) => {
                     let (plugin, update) = MygoPlugin::load_using(&path, &snapshot);
-                    (OnlinePlugin::Mygo(plugin), update)
+                    (OnlinePlugin::Mygo(Box::new(plugin)), update)
                 }
             };
             let _ = tx2.send((plugin, update));
@@ -2231,7 +2231,7 @@ fn load_one(
             let error = "扫描超时：插件顶层代码跑了超过 4 秒（可能死循环），已跳过".to_string();
             let plugin = match cand {
                 Candidate::MusicFree(p) => OnlinePlugin::MusicFree(Plugin::synthetic(p, error)),
-                Candidate::Mygo(p) => OnlinePlugin::Mygo(MygoPlugin::synthetic(p, error)),
+                Candidate::Mygo(p) => OnlinePlugin::Mygo(Box::new(MygoPlugin::synthetic(p, error))),
             };
             (plugin, None)
         }
@@ -2245,7 +2245,7 @@ pub fn discover_all(dir: &Path) -> Vec<OnlinePlugin> {
         .into_iter()
         .map(|c| match c {
             Candidate::MusicFree(p) => OnlinePlugin::MusicFree(Plugin::load(&p)),
-            Candidate::Mygo(p) => OnlinePlugin::Mygo(MygoPlugin::load(&p)),
+            Candidate::Mygo(p) => OnlinePlugin::Mygo(Box::new(MygoPlugin::load(&p))),
         })
         .collect();
     out.sort_by_key(|p| p.name());

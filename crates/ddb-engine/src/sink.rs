@@ -189,11 +189,11 @@ mod cpal_impl {
                     let shared = shared_cb.clone();
                     let stop = stop_cb.clone();
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                        if *stop.lock().unwrap() {
+                        if *stop.lock().unwrap_or_else(|e| e.into_inner()) {
                             data.fill(0.0);
                             return;
                         }
-                        let mut q = shared.lock().unwrap();
+                        let mut q = shared.lock().unwrap_or_else(|e| e.into_inner());
                         for s in data.iter_mut() {
                             *s = q.pop_front().unwrap_or(0.0);
                         }
@@ -208,11 +208,11 @@ mod cpal_impl {
                             let shared = shared_cb.clone();
                             let stop = stop_cb.clone();
                             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                                if *stop.lock().unwrap() {
+                                if *stop.lock().unwrap_or_else(|e| e.into_inner()) {
                                     data.fill(0);
                                     return;
                                 }
-                                let mut q = shared.lock().unwrap();
+                                let mut q = shared.lock().unwrap_or_else(|e| e.into_inner());
                                 for s in data.iter_mut() {
                                     *s = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
                                 }
@@ -269,7 +269,7 @@ mod cpal_impl {
             // 先塞进共享队列，再由设备自己取；队列超过 500ms 时阻塞等待消费
             let cap = (self.fmt.samplerate as usize * self.fmt.channels as usize) / 2;
             loop {
-                let mut q = self.shared.lock().unwrap();
+                let mut q = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 if q.len() < cap {
                     q.extend(samples.iter().copied());
                     return Ok(());
@@ -286,7 +286,7 @@ mod cpal_impl {
         fn flush(&mut self) -> std::io::Result<()> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
-                if self.shared.lock().unwrap().is_empty() {
+                if self.shared.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                     // 队列空不等于已经播完：设备回调还有一整个 buffer 在路上
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     return Ok(());
@@ -300,7 +300,7 @@ mod cpal_impl {
     impl Drop for CpalSink {
         fn drop(&mut self) {
             let _ = self.flush();
-            *self.stop.lock().unwrap() = true;
+            *self.stop.lock().unwrap_or_else(|e| e.into_inner()) = true;
             self.tx.take(); // 关闭通道，线程退出
             if let Some(j) = self.join.take() {
                 let _ = j.join();

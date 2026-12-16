@@ -2873,7 +2873,7 @@ mod tests {
         // 还没注入 resolver：不刷新
         assert!(engine.fresh_online_url(&e).is_none());
 
-        *slot.lock().unwrap() = Some(Arc::new(|entry: &audcore::Entry| {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(|entry: &audcore::Entry| {
             assert_eq!(entry.plugin.as_deref(), Some("测试插件"));
             Some("https://cdn.example.com/new.m4a".to_string())
         }));
@@ -2883,7 +2883,7 @@ mod tests {
         );
 
         // 插件给空串 = 解析失败，返回 None 让调用方沿用旧地址
-        *slot.lock().unwrap() = Some(Arc::new(|_: &audcore::Entry| Some(String::new())));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(|_: &audcore::Entry| Some(String::new())));
         assert!(engine.fresh_online_url(&e).is_none());
 
         // 本地文件根本不会去问插件
