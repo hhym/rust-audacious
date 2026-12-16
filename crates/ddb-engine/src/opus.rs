@@ -219,6 +219,8 @@ impl OggStream {
     }
 
     /// 第一页是 OpusHead、第二页是 OpusTags，音频从之后开始。
+    /// 只有测试在用（对齐「0 秒应从第一个音频页开始」这条规则），不开给生产代码。
+    #[cfg(test)]
     fn first_audio_page(&self) -> usize {
         self.pages.iter().position(|p| p.start != 0 && p.granule != 0 && p.granule != u64::MAX)
             .unwrap_or(self.pages.len().saturating_sub(1))

@@ -865,17 +865,6 @@ export const { title, artist: singer } = CONFIG;
         assert!(names.iter().any(|(k, v)| k == "singer" && v == "singer"));
     }
 
-    #[ignore]
-    fn scan_tmp_search() {
-        for name in ["05-5nd-music-1.6.2", "03-36dj-music-1.0.0", "16-fanqie-music-1.0.0", "24-i275-0.1.1"] {
-            let dir = std::path::Path::new("/tmp/ghhym_x").join(name);
-            let p = MygoPlugin::load(&dir);
-            match p.search_tracks("周杰伦", 0) {
-                Ok(list) => println!("SEARCH {name} -> {} 条, 首条 {:?}", list.len(), list.first().map(|v| v["title"].clone())),
-                Err(e) => println!("SEARCH {name} -> 失败 {e}"),
-            }
-        }
-    }
 
     #[test]
     fn cjs_module_exports_loads() {

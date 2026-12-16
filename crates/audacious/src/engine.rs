@@ -3003,7 +3003,7 @@ mod tests {
     /// 容量上限按 LRU 淘汰：先删最久没用的，删到够用就停，不超额删。
     #[test]
     fn plan_evictions_drops_oldest_until_under_limit() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{Duration, UNIX_EPOCH};
         let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
         let f = |name: &str, mb: u64, age: u64| {
             (
