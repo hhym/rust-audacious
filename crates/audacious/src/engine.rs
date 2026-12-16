@@ -690,6 +690,28 @@ struct Engine {
     stream_mark_at: std::time::Instant,
     /// 断流重连的等待时长，连不上就翻倍，最长 60 秒
     stream_wait_secs: u64,
+    /// 输出停滞检测：上一次读到的 sink 位置（`-1.0` 表示刚起播还没读数）
+    stall_raw: f64,
+    /// 位置最后一次有变化的时间
+    stall_mark_at: std::time::Instant,
+    /// 连着多少轨「设备开着但没人取样本」；到 3 条就不再每轨白等
+    stall_tracks: u32,
+    /// 下一轨直接用静音解码（本条输出已经证实不推进）
+    force_silent: bool,
+    /// 下一次起播要落到的位置（停滞后接着放，不从头开始）
+    pending_seek: Option<f64>,
+}
+
+/// 输出多久不推进就算「设备开着但没人取样本」
+const STALL_LIMIT: Duration = Duration::from_secs(3);
+
+/// sink 位置在一段时间里没动过，就认定这条输出其实没有出声。
+///
+/// 有两种表现：一种是一装东西就空（ALSA 的 null 设备），tick 里靠 `empty()` 认；
+/// 另一种更隐蔽——sink 不空、位置一动不动（远程会话拿不到音频端点、默认输出被别家
+/// 独占），`empty()` 永远是 false，界面就一直停在 0 秒。这里按位置是否变化来认。
+fn stall_should_fallback(raw: f64, last: f64, elapsed: Duration, limit: Duration) -> bool {
+    (raw - last).abs() <= 0.001 && elapsed > limit
 }
 
 /// 这台机器到底有没有真的声卡。
@@ -749,6 +771,11 @@ impl Engine {
             quick_advances: 0,
             sink: None,
             null: None,
+            stall_raw: -1.0,
+            stall_mark_at: std::time::Instant::now(),
+            stall_tracks: 0,
+            force_silent: false,
+            pending_seek: None,
         }
     }
 
@@ -1113,13 +1140,23 @@ impl Engine {
         let mut seg_done: Option<Arc<AtomicBool>> = None;
 
         let range = entry.range.map(|r| (r.start, r.end));
-        match self.try_device_start_at(&media_path, None, range) {
+        // 输出停滞后接着放：这一轨直接走静音解码，并落到卡住的那个位置
+        let seek_at = self.pending_seek.take();
+        let want_silent = std::mem::replace(&mut self.force_silent, false);
+        let device_try = if want_silent {
+            Err(anyhow::anyhow!("上一轨的音频输出没有推进"))
+        } else {
+            self.try_device_start_at(&media_path, seek_at, range)
+        };
+        match device_try {
             Ok((sink, info)) => {
                 self.sink = Some(sink);
                 sample_rate = info.sample_rate;
                 length = tagged_length(&entry, info.length);
                 format = info.format;
                 seg_done = Some(info.done);
+                // 带偏移起播时 sink 的 get_pos 又从 0 起算，位置显示要补回偏移
+                self.ddb_pos_base = seek_at.unwrap_or(0.0);
                 message = format!("正在播放 {}", entry.display_title());
                 log::info!("play #{} {}", index, entry.path.display());
             }
@@ -1130,6 +1167,9 @@ impl Engine {
                 }
                 match NullPlayer::start(media_path.clone(), range, self.spectrum.clone()) {
                     Ok(player) => {
+                        if let Some(pos) = seek_at.filter(|p| *p > 0.0) {
+                            player.seek(pos);
+                        }
                         sample_rate = player.rate;
                         length = tagged_length(&entry, player.length);
                         format = if player.used_ddb {
@@ -1161,11 +1201,13 @@ impl Engine {
         self.chain_cursor = Some(0);
         self.prefetch_tried = None;
         self.last_raw = 0.0;
+        self.stall_raw = -1.0;
+        self.stall_mark_at = std::time::Instant::now();
 
         if let Ok(mut st) = self.state.lock() {
             st.status = Status::Playing;
             st.current = Some(index);
-            st.position = 0.0;
+            st.position = seek_at.unwrap_or(0.0);
             st.length = length;
             st.title = entry.display_title();
             st.artist = entry.display_artist();
@@ -1464,6 +1506,9 @@ impl Engine {
             Err(_) => return,
         };
         if status != Status::Playing {
+            // 暂停期间位置本来就不该动，别让停滞计时把暂停算进去
+            self.stall_raw = -1.0;
+            self.stall_mark_at = std::time::Instant::now();
             return;
         }
 
@@ -1496,6 +1541,60 @@ impl Engine {
         // 先把 sink 的两个读数取出来（后面 prefetch 要 &mut self，不能再借着 sink 的不可变借用）
         let sink_read = self.sink.as_ref().map(|s| (s.get_pos().as_secs_f64(), s.empty()));
         if let Some((raw, sink_empty)) = sink_read {
+            // 设备开着但没人取样本时，sink 不空、位置一动不动（见 `stall_should_fallback`）。
+            // 认出来就换静音解码接着放，位置按真实时间轴走，不然界面永远停在 0 秒。
+            if stall_should_fallback(raw, self.stall_raw, self.stall_mark_at.elapsed(), STALL_LIMIT) {
+                let pos_now = self.ddb_pos_base + raw;
+                self.stall_tracks += 1;
+                if !SILENT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!(
+                        "音频输出没有推进（{} 秒停在 {pos_now:.1}s），改用静音解码（同类提示只报一次）",
+                        STALL_LIMIT.as_secs()
+                    );
+                }
+                if self.stall_tracks >= 3 {
+                    // 连着几轨都这样，就当这台机器没有可用输出，别每轨白等 3 秒
+                    self.device_failed = true;
+                    log::warn!(
+                        "连续 {} 轨输出都没有推进，本次运行改用静音解码",
+                        self.stall_tracks
+                    );
+                }
+                if let Some(old) = self.sink.take() {
+                    old.stop();
+                }
+                self.sink = None;
+                self.output = None;
+                self.chain.clear();
+                self.chain_cursor = None;
+                self.prefetch_tried = None;
+                self.last_raw = 0.0;
+                self.ddb_pos_base = 0.0;
+                self.ddb_path = None;
+                self.ddb_range = None;
+                self.force_silent = true;
+                self.pending_seek = if pos_now > 0.5 { Some(pos_now) } else { None };
+                self.stall_raw = -1.0;
+                self.stall_mark_at = std::time::Instant::now();
+                let cur = self
+                    .playlist
+                    .lock()
+                    .ok()
+                    .and_then(|pl| pl.playing.or(pl.selected));
+                match cur {
+                    Some(i) => self.start(i),
+                    None => self.stop_at_end(),
+                }
+                return;
+            }
+            if (raw - self.stall_raw).abs() > 0.001 {
+                self.stall_raw = raw;
+                self.stall_mark_at = std::time::Instant::now();
+                // 真出声超过 5 秒，说明这台的输出恢复正常了，重新给设备机会
+                if raw > 5.0 {
+                    self.stall_tracks = 0;
+                }
+            }
             if self.chain.is_empty() {
                 // 单段（普通文件，或跳转后重建的 sink）：位置是 sink 从 0 起算的原始值
                 let pos = self.ddb_pos_base + raw;
@@ -3065,5 +3164,28 @@ mod tests {
         assert_eq!(list[0].file, "f5.ape", "最新的在最前");
         assert_eq!(list[2].file, "f3.ape", "最老的被挤掉");
         assert!(list.iter().all(|f| f.file != "f1.ape" && f.file != "f2.ape"));
+    }
+
+    /// 输出停滞：位置 3 秒没动才算，走了 1 毫秒都不算；真在推进就永远不触发。
+    #[test]
+    fn stall_detects_frozen_position() {
+        let limit = Duration::from_secs(3);
+        // 真机实测卡住的读数：0.004988662 秒，反复读都一样
+        assert!(stall_should_fallback(
+            0.004988662,
+            0.004988662,
+            Duration::from_millis(3100),
+            limit
+        ));
+        assert!(!stall_should_fallback(
+            0.004988662,
+            0.004988662,
+            Duration::from_millis(500),
+            limit
+        ));
+        // 正常播放：位置在往前爬，不触发
+        assert!(!stall_should_fallback(12.5, 12.4, Duration::from_secs(30), limit));
+        // 刚起播的哨兵值（-1.0）不算停滞
+        assert!(!stall_should_fallback(0.0, -1.0, Duration::from_secs(30), limit));
     }
 }
